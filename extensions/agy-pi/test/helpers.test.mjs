@@ -95,11 +95,14 @@ function withFakeAgy(script, run) {
 	chmodSync(binPath, 0o755);
 
 	const previousBin = process.env.AGY_PI_BIN;
+	const previousCache = process.env.AGY_PI_CACHE;
 	process.env.AGY_PI_BIN = binPath;
+	process.env.AGY_PI_CACHE = join(dir, "models.json");
 	return Promise.resolve()
 		.then(run)
 		.finally(() => {
 			restoreEnv("AGY_PI_BIN", previousBin);
+			restoreEnv("AGY_PI_CACHE", previousCache);
 			rmSync(dir, { recursive: true, force: true });
 		});
 }
@@ -181,11 +184,23 @@ test("checkAgyStatus reports unusable when --version exits nonzero", async () =>
 });
 
 function withClearedModels(run) {
+	// Loading the extension reads the catalog cache and fires a background
+	// probe, so isolate both from the developer's real cache and agy binary.
+	const dir = mkdtempSync(join(tmpdir(), "agy-pi-cleared-"));
 	const previousModels = process.env.AGY_PI_MODELS;
+	const previousCache = process.env.AGY_PI_CACHE;
+	const previousBin = process.env.AGY_PI_BIN;
 	delete process.env.AGY_PI_MODELS;
+	process.env.AGY_PI_CACHE = join(dir, "models.json");
+	process.env.AGY_PI_BIN = missingBin();
 	return Promise.resolve()
 		.then(run)
-		.finally(() => restoreEnv("AGY_PI_MODELS", previousModels));
+		.finally(() => {
+			restoreEnv("AGY_PI_MODELS", previousModels);
+			restoreEnv("AGY_PI_CACHE", previousCache);
+			restoreEnv("AGY_PI_BIN", previousBin);
+			rmSync(dir, { recursive: true, force: true });
+		});
 }
 
 const TAB_MODELS_SCRIPT = `
