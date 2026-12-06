@@ -1,6 +1,7 @@
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { truncateToWidth, visibleWidth } from "@earendil-works/pi-tui";
-import { execFileSync } from "node:child_process";
+import { execFile } from "node:child_process";
+import { promisify } from "node:util";
 import * as path from "node:path";
 import {
 	addAssistantMessageCost,
@@ -47,9 +48,16 @@ interface CurrentResponseSpeed {
 	inProgress: boolean;
 }
 
-const GIT_REFRESH_MS = 5_000;
-const PR_REFRESH_MS = 60_000;
+const SYSTEM_REFRESH_MS = 10_000;
+const GIT_FALLBACK_REFRESH_MS = 60_000;
+const GIT_DEBOUNCE_MS = 1_500;
+const PR_REFRESH_NO_PR_MS = 2 * 60_000;
+const PR_REFRESH_WITH_PR_MS = 10 * 60_000;
+const GIT_TIMEOUT_MS = 2_000;
+const GH_TIMEOUT_MS = 5_000;
 const SPEED_RENDER_THROTTLE_MS = 250;
+
+const execFileAsync = promisify(execFile);
 const NARROW_BRANCH_WIDTH_RATIO = 0.55;
 const MIN_NARROW_BRANCH_WIDTH = 8;
 
@@ -85,6 +93,7 @@ export default function statuslinePiExtension(pi: ExtensionAPI) {
 	let enabled = loadPreferences()?.enabled ?? true;
 	let gitInfo: GitInfo = { changedFiles: 0 };
 	let refreshTimer: ReturnType<typeof setInterval> | undefined;
+	let gitDebounceTimer: ReturnType<typeof setTimeout> | undefined;
 	let lastGitRefresh = 0;
 	let lastPrRefresh = 0;
 	let lastPrBranch: string | undefined;
@@ -98,6 +107,15 @@ export default function statuslinePiExtension(pi: ExtensionAPI) {
 	let cpuSampler: CpuSampler = createCpuSampler();
 	let systemUsage: SystemUsageSnapshot = refreshSystemUsage(cpuSampler);
 	let notifiedGptContextBreakpoint = false;
+	let mounted = false;
+	let mountGeneration = 0;
+	let prEpoch = 0;
+	let cachedUsage: ReturnType<typeof getUsage> | undefined;
+	let footerVersion = 0;
+	let gitRefreshInFlight: Promise<void> | undefined;
+	let gitRefreshQueued:
+		| { cwd: string; forcePr: boolean; promise: Promise<void>; resolve: () => void }
+		| undefined;
 
 	pi.on("session_start", async (_event, ctx) => {
 		if (!ctx.hasUI) return;
@@ -106,8 +124,12 @@ export default function statuslinePiExtension(pi: ExtensionAPI) {
 	});
 
 	pi.on("session_shutdown", async () => {
-		if (refreshTimer) clearInterval(refreshTimer);
-		refreshTimer = undefined;
+		mountGeneration += 1;
+		prEpoch += 1;
+		mounted = false;
+		stopTimers();
+		clearQueuedRefresh();
+		cachedUsage = undefined;
 		renderRequested = undefined;
 		resetResponseSpeed();
 		sessionCost = createEmptySessionCostState();
@@ -121,10 +143,12 @@ export default function statuslinePiExtension(pi: ExtensionAPI) {
 		sessionCost = aggregateSessionCostFromContext(ctx);
 		notifiedGptContextBreakpoint = false;
 		maybeNotifyGptContextBreakpoint(ctx);
+		bumpFooterVersion();
 		requestRender();
 	});
 	pi.on("thinking_level_select", async (_event, _ctx) => {
 		resetResponseSpeed();
+		bumpFooterVersion();
 		requestRender();
 	});
 	pi.on("message_start", async (event, ctx) => {
@@ -138,11 +162,11 @@ export default function statuslinePiExtension(pi: ExtensionAPI) {
 			durationMs: 0,
 			inProgress: true,
 		});
+		bumpFooterVersion();
 		requestRender();
 	});
-	pi.on("message_update", async (event, ctx) => {
+	pi.on("message_update", async (event, _ctx) => {
 		if (event.message.role !== "assistant") return;
-		maybeNotifyGptContextBreakpoint(ctx);
 		if (responseStartMs === undefined) return;
 
 		const streamEvent = event.assistantMessageEvent;
@@ -178,11 +202,32 @@ export default function statuslinePiExtension(pi: ExtensionAPI) {
 		responseStartMs = undefined;
 		liveOutputTokenEstimate = 0;
 		sessionCost = addAssistantMessageCost(sessionCost, event.message.usage, ctx.model);
+		bumpFooterVersion();
 		requestRender();
 	});
 	pi.on("tool_result", async (_event, ctx) => {
 		maybeNotifyGptContextBreakpoint(ctx);
-		refreshGit(ctx.cwd, { forceGit: true });
+		if (mounted && enabled && ctx.hasUI) scheduleGitRefresh(ctx.cwd);
+		requestRender();
+	});
+	pi.on("agent_end", async (_event, ctx) => {
+		maybeNotifyGptContextBreakpoint(ctx);
+		if (mounted && enabled && ctx.hasUI) scheduleGitRefresh(ctx.cwd, 0);
+		requestRender();
+	});
+	pi.on("input", async (_event, ctx) => {
+		if (mounted && enabled && ctx.hasUI) scheduleGitRefresh(ctx.cwd, 0);
+		return { action: "continue" };
+	});
+	pi.on("user_bash", async (_event, ctx) => {
+		if (mounted && enabled && ctx.hasUI) scheduleGitRefresh(ctx.cwd);
+	});
+	pi.on("session_compact", async (_event, ctx) => {
+		maybeNotifyGptContextBreakpoint(ctx);
+		requestRender();
+	});
+	pi.on("session_tree", async (_event, ctx) => {
+		maybeNotifyGptContextBreakpoint(ctx);
 		requestRender();
 	});
 
@@ -216,7 +261,7 @@ export default function statuslinePiExtension(pi: ExtensionAPI) {
 	pi.registerCommand("statusline-refresh", {
 		description: "Refresh statusline-pi git and PR data",
 		handler: async (_args, ctx) => {
-			refreshStatusline(ctx);
+			await refreshStatusline(ctx);
 		},
 	});
 
@@ -228,7 +273,7 @@ export default function statuslinePiExtension(pi: ExtensionAPI) {
 		const choice = await ctx.ui.select("statusline-pi", [toggleLabel, "Refresh", "Close"]);
 		if (choice === undefined || choice === "Close") return;
 		if (choice === "Refresh") {
-			refreshStatusline(ctx);
+			await refreshStatusline(ctx);
 			return;
 		}
 		if (choice === toggleLabel) await setEnabled(nextEnabled, ctx);
@@ -248,56 +293,110 @@ export default function statuslinePiExtension(pi: ExtensionAPI) {
 		if (ctx.hasUI) ctx.ui.notify(`statusline-pi ${enabled ? "enabled" : "disabled"}`, "info");
 	}
 
-	function refreshStatusline(ctx: ExtensionContext): void {
-		refreshGit(ctx.cwd, { forceGit: true, forcePr: true });
+	async function refreshStatusline(ctx: ExtensionContext): Promise<void> {
+		syncContextUsage(ctx);
+		await refreshGit(ctx.cwd, { forceGit: true, forcePr: true });
 		requestRender();
 		if (ctx.hasUI) ctx.ui.notify("statusline-pi refreshed", "info");
 	}
 
 	function mount(ctx: ExtensionContext): void {
 		if (!enabled || !ctx.hasUI) return;
+		mountGeneration += 1;
+		mounted = true;
 
+		syncContextUsage(ctx);
 		sessionCost = aggregateSessionCostFromContext(ctx);
 		cpuSampler = createCpuSampler();
 		systemUsage = refreshSystemUsage(cpuSampler);
-		refreshGit(ctx.cwd, { forceGit: true, forcePr: true });
+		void refreshGit(ctx.cwd, { forceGit: true, forcePr: true });
 
 		ctx.ui.setFooter((tui, theme, footerData) => {
 			const unsubscribeBranch = footerData.onBranchChange(() => {
-				refreshGit(ctx.cwd, { forceGit: true, forcePr: true });
+				prEpoch += 1;
+				const liveBranch = footerData.getGitBranch?.() || undefined;
+				if (liveBranch !== undefined && liveBranch !== gitInfo.branch) {
+					gitInfo = { ...gitInfo, branch: liveBranch, prNumber: undefined };
+					lastPrBranch = undefined;
+					lastPrRefresh = 0;
+				}
+				bumpFooterVersion();
+				void refreshGit(ctx.cwd, { forceGit: true, forcePr: true });
 				tui.requestRender();
 			});
 
 			renderRequested = () => tui.requestRender();
+
+			let cachedRender:
+				| {
+						width: number;
+						footerVersion: number;
+						cwd: string;
+						provider: string | undefined;
+						modelId: string | undefined;
+						reasoning: boolean | undefined;
+						contextWindow: number | undefined;
+						costInput: number | undefined;
+						costOutput: number | undefined;
+						costCacheRead: number | undefined;
+						costCacheWrite: number | undefined;
+						thinking: string | undefined;
+						branch: string;
+						extStatusKey: string;
+						contextDisplayMode: string;
+						lines: string[];
+				  }
+				| undefined;
 
 			return {
 				dispose() {
 					unsubscribeBranch();
 				},
 				invalidate() {
-					tui.requestRender();
+					cachedRender = undefined;
 				},
 				render(width: number): string[] {
-					const usage = getUsage(ctx);
+					const usage = cachedUsage ?? syncContextUsage(ctx);
+					const branch = gitInfo.branch ?? footerData.getGitBranch?.() ?? "no-git";
+					const changed = gitInfo.changedFiles;
+					const extensionStatuses = footerData.getExtensionStatuses?.();
+					const extStatusKey = extensionStatuses?.size ? Array.from(extensionStatuses.values()).join("\n") : "";
+					const thinking = pi.getThinkingLevel?.();
+					const contextDisplayMode = process.env.STATUSLINE_PI_CONTEXT ?? "";
+					if (
+						cachedRender !== undefined &&
+						cachedRender.width === width &&
+						cachedRender.footerVersion === footerVersion &&
+						cachedRender.cwd === ctx.cwd &&
+						cachedRender.provider === ctx.model?.provider &&
+						cachedRender.modelId === ctx.model?.id &&
+						cachedRender.reasoning === ctx.model?.reasoning &&
+						cachedRender.contextWindow === ctx.model?.contextWindow &&
+						cachedRender.costInput === ctx.model?.cost?.input &&
+						cachedRender.costOutput === ctx.model?.cost?.output &&
+						cachedRender.costCacheRead === ctx.model?.cost?.cacheRead &&
+						cachedRender.costCacheWrite === ctx.model?.cost?.cacheWrite &&
+						cachedRender.thinking === thinking &&
+						cachedRender.branch === branch &&
+						cachedRender.extStatusKey === extStatusKey &&
+						cachedRender.contextDisplayMode === contextDisplayMode
+					) {
+						return cachedRender.lines;
+					}
+
+					const dir = path.basename(ctx.cwd) || ctx.cwd;
+					const separator = theme.fg("borderMuted", " │ ");
 					const zone = getZone(usage.usedRatio, usage.contextWindow);
 					const cost = formatCostSection(theme, sessionCost, ctx);
 					const model = formatModelName(ctx, pi);
-					const dir = path.basename(ctx.cwd) || ctx.cwd;
-					const branch = gitInfo.branch ?? footerData.getGitBranch?.() ?? "no-git";
-					const changed = gitInfo.changedFiles;
-					const separator = theme.fg("borderMuted", " │ ");
 
 					const statuslines = formatResponsiveStatusline(
 						{
 							dir: theme.fg("mdLink", dir),
 							git: formatGitSection(theme, branch, changed, gitInfo.prNumber),
-							compactGit: formatGitSection(
-								theme,
-								branch,
-								changed,
-								gitInfo.prNumber,
-								getNarrowBranchWidth(width),
-							),
+							get compactGit() {
+								return formatGitSection(theme, branch, changed, gitInfo.prNumber, getNarrowBranchWidth(width));
+							},
 							context: formatContextSection(theme, usage, zone),
 							speed: formatSpeedSection(theme, responseSpeed),
 							cost,
@@ -307,35 +406,99 @@ export default function statuslinePiExtension(pi: ExtensionAPI) {
 						separator,
 						width,
 					);
-					const extensionStatuses = Array.from(footerData.getExtensionStatuses?.().values() ?? []).map((status) =>
+					const extensionStatusLines = Array.from(extensionStatuses?.values() ?? []).map((status) =>
 						truncateToWidth(status, width),
 					);
 
-					return [...statuslines, ...extensionStatuses];
+					const lines = [...statuslines, ...extensionStatusLines];
+					cachedRender = {
+						width,
+						footerVersion,
+						cwd: ctx.cwd,
+						provider: ctx.model?.provider,
+						modelId: ctx.model?.id,
+						reasoning: ctx.model?.reasoning,
+						contextWindow: ctx.model?.contextWindow,
+						costInput: ctx.model?.cost?.input,
+						costOutput: ctx.model?.cost?.output,
+						costCacheRead: ctx.model?.cost?.cacheRead,
+						costCacheWrite: ctx.model?.cost?.cacheWrite,
+						thinking,
+						branch,
+						extStatusKey,
+						contextDisplayMode,
+						lines,
+					};
+					return lines;
 				},
 			};
 		});
 
 		if (refreshTimer) clearInterval(refreshTimer);
 		refreshTimer = setInterval(() => {
-			refreshGit(ctx.cwd);
-			systemUsage = refreshSystemUsage(cpuSampler);
-			requestRender();
-		}, GIT_REFRESH_MS);
+			const nextSystemUsage = refreshSystemUsage(cpuSampler);
+			const systemChanged =
+				roundOptional(nextSystemUsage.cpuPercent) !== roundOptional(systemUsage.cpuPercent) ||
+				roundOptional(nextSystemUsage.memPercent) !== roundOptional(systemUsage.memPercent);
+			systemUsage = nextSystemUsage;
+			if (systemChanged) {
+				bumpFooterVersion();
+				requestRender();
+			}
+			void refreshGit(ctx.cwd);
+		}, SYSTEM_REFRESH_MS);
+		refreshTimer.unref?.();
 	}
 
 	function unmount(ctx: ExtensionContext): void {
-		if (refreshTimer) clearInterval(refreshTimer);
-		refreshTimer = undefined;
+		mountGeneration += 1;
+		prEpoch += 1;
+		mounted = false;
+		stopTimers();
+		clearQueuedRefresh();
+		cachedUsage = undefined;
 		renderRequested = undefined;
 		notifiedGptContextBreakpoint = false;
 		if (ctx.hasUI) ctx.ui.setFooter(undefined);
 	}
 
+	function stopTimers(): void {
+		if (refreshTimer) clearInterval(refreshTimer);
+		refreshTimer = undefined;
+		if (gitDebounceTimer) clearTimeout(gitDebounceTimer);
+		gitDebounceTimer = undefined;
+	}
+
+	function clearQueuedRefresh(): void {
+		const queued = gitRefreshQueued;
+		gitRefreshQueued = undefined;
+		queued?.resolve();
+	}
+
+	function bumpFooterVersion(): void {
+		footerVersion += 1;
+	}
+
+	function syncContextUsage(ctx: ExtensionContext): ReturnType<typeof getUsage> {
+		const usage = getUsage(ctx);
+		if (
+			!cachedUsage ||
+			cachedUsage.contextWindow !== usage.contextWindow ||
+			cachedUsage.usedTokens !== usage.usedTokens ||
+			cachedUsage.usedRatio !== usage.usedRatio ||
+			cachedUsage.remainingTokens !== usage.remainingTokens ||
+			cachedUsage.remainingPercent !== usage.remainingPercent
+		) {
+			cachedUsage = usage;
+			bumpFooterVersion();
+		}
+		return usage;
+	}
+
 	function maybeNotifyGptContextBreakpoint(ctx: ExtensionContext): void {
 		if (!enabled || !ctx.hasUI) return;
 
-		const { usedTokens } = getUsage(ctx);
+		const { usedTokens } = syncContextUsage(ctx);
 		if (!isGptModel(ctx.model) || usedTokens < GPT_CONTEXT_PRICE_BREAKPOINT_TOKENS) {
 			notifiedGptContextBreakpoint = false;
 			return;
@@ -355,6 +518,7 @@ export default function statuslinePiExtension(pi: ExtensionAPI) {
 		const now = Date.now();
 		if (now - lastSpeedRender < SPEED_RENDER_THROTTLE_MS) return;
 		lastSpeedRender = now;
+		bumpFooterVersion();
 		requestRender();
 	}
 
@@ -364,18 +528,84 @@ export default function statuslinePiExtension(pi: ExtensionAPI) {
 		responseStartMs = undefined;
 		liveOutputTokenEstimate = 0;
 		lastSpeedRender = 0;
+		bumpFooterVersion();
 	}
 
-	function refreshGit(cwd: string, options: { forceGit?: boolean; forcePr?: boolean } = {}): void {
-		const now = Date.now();
-		if (!options.forceGit && now - lastGitRefresh < GIT_REFRESH_MS) return;
-		lastGitRefresh = now;
+	function scheduleGitRefresh(cwd: string, delayMs = GIT_DEBOUNCE_MS): void {
+		if (gitDebounceTimer) clearTimeout(gitDebounceTimer);
+		gitDebounceTimer = setTimeout(() => {
+			gitDebounceTimer = undefined;
+			void refreshGit(cwd, { forceGit: true });
+		}, delayMs);
+		gitDebounceTimer.unref?.();
+	}
 
-		const previousBranch = gitInfo.branch;
-		const branch = runGit(cwd, ["branch", "--show-current"]) || runGit(cwd, ["rev-parse", "--abbrev-ref", "HEAD"]);
+	function refreshGit(cwd: string, options: { forceGit?: boolean; forcePr?: boolean } = {}): Promise<void> {
+		if (!options.forceGit && Date.now() - lastGitRefresh < GIT_FALLBACK_REFRESH_MS) return Promise.resolve();
+
+		if (gitRefreshInFlight) {
+			if (gitRefreshQueued) {
+				gitRefreshQueued.cwd = cwd;
+				gitRefreshQueued.forcePr = gitRefreshQueued.forcePr || options.forcePr === true;
+				return gitRefreshQueued.promise;
+			}
+			let resolve!: () => void;
+			const promise = new Promise<void>((resolver) => {
+				resolve = resolver;
+			});
+			gitRefreshQueued = { cwd, forcePr: options.forcePr === true, promise, resolve };
+			return promise;
+		}
+
+		gitRefreshInFlight = runGitRefreshLoop(cwd, options).finally(() => {
+			gitRefreshInFlight = undefined;
+		});
+		return gitRefreshInFlight;
+	}
+
+	async function runGitRefreshLoop(
+		initialCwd: string,
+		initialOptions: { forceGit?: boolean; forcePr?: boolean },
+	): Promise<void> {
+		let job: { cwd: string; forcePr: boolean; resolve?: () => void } | undefined = {
+			cwd: initialCwd,
+			forcePr: initialOptions.forcePr === true,
+		};
+
+		while (job) {
+			const generation = mountGeneration;
+			const current = job;
+			try {
+				if (generation === mountGeneration) {
+					await performGitRefresh(current.cwd, current.forcePr, generation);
+				}
+			} finally {
+				current.resolve?.();
+			}
+
+			if (generation !== mountGeneration) {
+				clearQueuedRefresh();
+				break;
+			}
+
+			const queued = gitRefreshQueued;
+			gitRefreshQueued = undefined;
+			job = queued ? { cwd: queued.cwd, forcePr: queued.forcePr, resolve: queued.resolve } : undefined;
+		}
+	}
+
+	async function performGitRefresh(cwd: string, forcePr: boolean, generation: number): Promise<void> {
+		lastGitRefresh = Date.now();
+
+		let branch = await runGit(cwd, ["branch", "--show-current"]);
+		if (!branch) branch = await runGit(cwd, ["rev-parse", "--abbrev-ref", "HEAD"]);
 		// Background poll: don't take .git/index.lock, or it races the user's own git add/commit.
-		const porcelain = runGit(cwd, ["--no-optional-locks", "status", "--porcelain"]);
+		const porcelain = await runGit(cwd, ["--no-optional-locks", "status", "--porcelain"]);
+		if (generation !== mountGeneration) return;
+
 		const changedFiles = porcelain ? porcelain.split("\n").filter((line) => line.trim()).length : 0;
+		const previousBranch = gitInfo.branch;
+		const changed = previousBranch !== (branch || undefined) || gitInfo.changedFiles !== changedFiles;
 
 		gitInfo = {
 			...gitInfo,
@@ -384,54 +614,74 @@ export default function statuslinePiExtension(pi: ExtensionAPI) {
 		};
 
 		if (previousBranch !== gitInfo.branch) {
+			prEpoch += 1;
 			lastPrBranch = undefined;
 			lastPrRefresh = 0;
 			gitInfo.prNumber = undefined;
 		}
 
-		refreshPr(cwd, options.forcePr);
+		if (changed) {
+			bumpFooterVersion();
+			requestRender();
+		}
+
+		await refreshPr(cwd, forcePr, generation);
 	}
 
-	function refreshPr(cwd: string, force = false): void {
+	async function refreshPr(cwd: string, force = false, generation = mountGeneration): Promise<void> {
 		if (!gitInfo.branch) return;
 
 		const now = Date.now();
-		const refreshInterval = gitInfo.prNumber ? PR_REFRESH_MS : GIT_REFRESH_MS;
+		const refreshInterval = gitInfo.prNumber ? PR_REFRESH_WITH_PR_MS : PR_REFRESH_NO_PR_MS;
 		if (!force && lastPrBranch === gitInfo.branch && now - lastPrRefresh < refreshInterval) return;
 
 		lastPrBranch = gitInfo.branch;
 		lastPrRefresh = now;
 
+		const branch = gitInfo.branch;
+		const epoch = prEpoch;
+		let prNumber: number | undefined;
 		try {
-			const output = execFileSync("gh", ["pr", "view", "--json", "number", "--jq", ".number"], {
+			const { stdout } = await execFileAsync("gh", ["pr", "view", "--json", "number", "--jq", ".number"], {
 				cwd,
 				encoding: "utf8",
-				stdio: ["ignore", "pipe", "ignore"],
-				timeout: 3_000,
-			}).trim();
-			const number = Number(output);
-			gitInfo.prNumber = Number.isFinite(number) && number > 0 ? number : undefined;
+				timeout: GH_TIMEOUT_MS,
+			});
+			const number = Number(stdout.trim());
+			prNumber = Number.isFinite(number) && number > 0 ? number : undefined;
 		} catch {
-			gitInfo.prNumber = undefined;
+			prNumber = undefined;
+		}
+
+		if (generation !== mountGeneration || epoch !== prEpoch || gitInfo.branch !== branch) return;
+
+		if (gitInfo.prNumber !== prNumber) {
+			gitInfo.prNumber = prNumber;
+			bumpFooterVersion();
+			requestRender();
 		}
 	}
 }
 
-function isTuiContext(ctx: ExtensionContext): boolean {
-	return (ctx as ModeAwareContext).mode === "tui" && ctx.hasUI;
-}
-
-function runGit(cwd: string, args: string[]): string {
+async function runGit(cwd: string, args: string[]): Promise<string> {
 	try {
-		return execFileSync("git", args, {
+		const { stdout } = await execFileAsync("git", args, {
 			cwd,
 			encoding: "utf8",
-			stdio: ["ignore", "pipe", "ignore"],
-			timeout: 2_000,
-		}).trim();
+			timeout: GIT_TIMEOUT_MS,
+		});
+		return stdout.trim();
 	} catch {
 		return "";
 	}
+}
+
+function roundOptional(value: number | undefined): number | undefined {
+	return value === undefined ? undefined : Math.round(value);
+}
+
+function isTuiContext(ctx: ExtensionContext): boolean {
+	return (ctx as ModeAwareContext).mode === "tui" && ctx.hasUI;
 }
 
 function getUsage(ctx: ExtensionContext): {
@@ -514,9 +764,12 @@ export function truncatePlainTextToWidth(text: string, maxWidth: number, ellipsi
 
 	const targetWidth = Math.max(0, maxWidth - visibleWidth(ellipsis));
 	let output = "";
+	let outputWidth = 0;
 	for (const character of text) {
-		if (visibleWidth(output + character) > targetWidth) break;
+		const characterWidth = visibleWidth(character);
+		if (outputWidth + characterWidth > targetWidth) break;
 		output += character;
+		outputWidth += characterWidth;
 	}
 	return `${output}${ellipsis}`;
 }
