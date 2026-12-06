@@ -24,6 +24,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **statusline-pi**: Typing lag during git and PR refreshes is gone (#160). Git and `gh` lookups now run asynchronously instead of blocking the event loop with `execFileSync`, bursts of tool results are coalesced into a single `git --no-optional-locks status --porcelain` call behind a 1.5 s debounce with single-flight queueing, branches without a PR back off `gh pr view` polling to 2 minutes (10 minutes with a PR), stale PR lookups are dropped after a branch switch, and print mode (`pi -p`) never spawns `git`/`gh`. Residual keystroke lag is fixed too: context usage and rendered footer lines are cached instead of recomputed on every render, streaming `message_update` deltas no longer call `ctx.getContextUsage()`, `invalidate()` no longer double-renders, and branch truncation is O(L) instead of O(L²).
+- **opencode-pi**: The bridge no longer sends its Basic-auth header to an origin it did not start. `opencode serve` reports its URL on stdout, and the bridge used to trust any `http(s)://` line it found there; it now accepts only `127.0.0.1`, `[::1]`, or `localhost` with an explicit port, rejects a URL that carries credentials, and stops the child when the banner is rejected. Startup errors also redact the generated password from the captured output. Rejected banners also omit raw child output from the error, output is redacted before the 20 KB buffer slice, post-failure chunks are ignored, and banners split across stdout chunks wait for trailing whitespace. Follow-up hardening building on #152 by @MaxGB23.
 - **opencode-pi**: OpenCode v1 can call the free models again. The v1 agent denied every tool, and OpenCode's free-tier gateway rejects a request that declares none ("OpenCode's free tier can only be used from within OpenCode"). Like the v2 agent, it now keeps one inert `read` rule that asks for approval, and the ask is always rejected, so the read never executes.
 - **opencode-pi**: OpenCode v1 no longer spends a second request on the same model to title each new session; on the free tier that request shared the rate limit with the turn. The bridge instructions also say that OpenCode's `<env>` block describes the bridge's scratch directory, not the directory Pi runs tools in.
 - **opencode-pi**: Print mode no longer crashes with "This extension ctx is stale" on an empty prompt or a print-mode `/opencode-pi` command. The background startup check could finish after `session_shutdown`; startup notices now run only while their session is still current.
@@ -52,6 +54,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **claude-code-pi 1.2.0**: `CLAUDE_CODE_PI_TIMEOUT_MS` above 2147483647 no longer fails every turn at once; it is capped at the timer maximum. Invalid `CLAUDE_CODE_PI_TIMEOUT_MS` and `CLAUDE_CODE_PI_CONTEXT_WINDOW` values (`5s`, `0x10`, `200k`) now fall back to the default with a startup warning instead of being ignored or producing a 16-token window. Model aliases in `CLAUDE_CODE_PI_MODELS` match in any case (`Sonnet`, `HAIKU`).
 - **claude-code-pi 1.2.0**: The package installs next to Pi 1.x: the Pi peer dependencies are now `*`, as Pi's package docs ask, instead of `^0.75.4`, which made `npm install` fail with ERESOLVE.
 - **claude-code-pi 1.2.0**: The missing-CLI warning has a single `claude-code-pi:` prefix and fits the setup: with `CLAUDE_CODE_PI_BIN` set it says to fix or unset it, otherwise it gives the install and PATH advice. The commands printed by `status` and `test` shell-quote a `CLAUDE_CODE_PI_BIN` path that contains spaces.
+
+### Removed
+
+- **cache-warm**: Removed the `cache-warm` extension from the repository.
 
 ## [0.3.0] — 2026-09-28
 
