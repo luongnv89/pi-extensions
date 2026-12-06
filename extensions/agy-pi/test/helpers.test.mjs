@@ -7,6 +7,7 @@ import { fileURLToPath } from "node:url";
 
 const extRoot = join(dirname(fileURLToPath(import.meta.url)), "..");
 const {
+	default: agyPiExtension,
 	agyArgs,
 	agyBin,
 	agySlugForLevel,
@@ -17,9 +18,67 @@ const {
 	parseAgyModelsOutput,
 	resolveTurnTimeoutMs,
 	setupGuidance,
+	showAgyPanelList,
 	streamAgy,
 	toBaseModels,
 } = await import(`file://${join(extRoot, "src/index.ts")}`);
+
+test("detail pagination preserves order, action collisions, boundaries, and exits", async () => {
+	const records = ["Back", "Next", "Close", "Previous", "Back"];
+	const actions = ["detail", ...Array.from({ length: 4 }, () => ["Next", "detail"]).flat(), "Next", ...Array(4).fill("Previous"), "Previous", "Back"];
+	const pages = [];
+	assert.equal(await showAgyPanelList({ ui: { async select(title, options) {
+		assert.ok(pages.length < actions.length);
+		const previous = pages.at(-1) ?? 1;
+		const action = actions[pages.length - 1];
+		const page = pages.length === 0 ? 1 : action === "Next" ? Math.min(5, previous + 1) : action === "Previous" ? Math.max(1, previous - 1) : previous;
+		pages.push(page);
+		assert.equal(title, `Details (${page}/5)`);
+		assert.deepEqual(options, [`• ${records[page - 1]}`, ...(page > 1 ? ["Previous"] : []), ...(page < 5 ? ["Next"] : []), "Back", "Close"]);
+		assert.ok(options.length <= 5);
+		return actions[pages.length - 1] === "detail" ? options[0] : actions[pages.length - 1];
+	} } }, "Details", records), "Back");
+	assert.deepEqual(pages, [1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 5, 4, 3, 2, 1, 1]);
+	for (const [lines, answer, expected] of [[[], "Back", "No details available."], [["Close"], "Close", "Close"], [["Next"], undefined, "Next"]]) {
+		let calls = 0;
+		assert.equal(await showAgyPanelList({ ui: { async select(title, options) {
+			calls++;
+			assert.equal(title, "Details (1/1)");
+			assert.deepEqual(options, [`• ${expected}`, "Back", "Close"]);
+			return answer;
+		} } }, "Details", lines), answer);
+		assert.equal(calls, 1);
+	}
+});
+
+test("0.75.5 selector fits actual agy configuration title and credentials detail at 40x15", async () => {
+	const { ExtensionSelectorComponent } = await import("../node_modules/@earendil-works/pi-coding-agent/dist/modes/interactive/components/extension-selector.js");
+	const { initTheme } = await import("../node_modules/@earendil-works/pi-coding-agent/dist/modes/interactive/theme/theme.js");
+	initTheme("dark");
+	const lines = ["AGY_PI_MODELS: default", "Credentials: managed externally by agy CLI (contents not read)", "Registered model source: bundled catalog"];
+	const segments = [];
+	await showAgyPanelList({ ui: { async select(title, options) {
+		assert.ok(options[0].startsWith("• "));
+		segments.push(options[0].slice(2));
+		assert.ok(options[0].slice(2).length <= 40);
+		assert.ok(title.length <= 38);
+		const component = new ExtensionSelectorComponent(title, options, () => {}, () => {});
+		const rows = component.render(40).map((row) => row.replace(/\x1b\[[0-9;]*m/gu, ""));
+		assert.ok(rows.length <= 15, `${title}: ${rows.length} rows`);
+		assert.ok(rows.some((row) => row.includes(title)));
+		assert.ok(rows.some((row) => row.includes("→ • ")));
+		if (title === "agy-pi configuration (2/4)") {
+			assert.ok(rows.some((row) => row.includes("→ • Credentials:")));
+		}
+		component.dispose();
+		return options.includes("Next") ? "Next" : "Close";
+	} } }, "agy-pi configuration (source presence)", lines);
+	assert.equal(segments.join(""), lines.join(""));
+	await showAgyPanelList({ ui: { async select(title) {
+		assert.equal(title, `${"X".repeat(30)} (1/1)`);
+		return "Back";
+	} } }, "X".repeat(80), ["ok"]);
+});
 
 // process.env values are coerced to strings, so `process.env.X = undefined`
 // sets it to the literal string "undefined" instead of clearing it. Restore
@@ -179,6 +238,29 @@ test("toBaseModels collapses effort variants and uses the CLI display name", () 
 	assert.equal(models[1].effortLevels, undefined);
 });
 
+test("toBaseModels collapses -xhigh effort variants and keeps non-effort models intact", () => {
+	const models = toBaseModels([
+		{ id: "gemini-4-hydrogen-high", name: "Gemini 4 Hydrogen (High)" },
+		{ id: "gemini-4-hydrogen-xhigh", name: "Gemini 4 Hydrogen (XHigh)" },
+		{ id: "gemini-4-hydrogen-medium", name: "Gemini 4 Hydrogen (Medium)" },
+		{ id: "gemini-4-hydrogen-low", name: "Gemini 4 Hydrogen (Low)" },
+		{ id: "gemini-pro-orchestrator-g1-pro", name: "Orchestrator (Argon)" },
+	]);
+	assert.equal(models.length, 2);
+	assert.equal(models[0].id, "gemini-4-hydrogen");
+	assert.equal(models[0].name, "Gemini 4 Hydrogen");
+	assert.deepEqual(new Set(models[0].effortLevels), new Set(["xhigh", "high", "medium", "low"]));
+	assert.equal(models[1].id, "gemini-pro-orchestrator-g1-pro");
+	assert.equal(models[1].name, "Orchestrator (Argon)");
+	assert.equal(models[1].effortLevels, undefined);
+
+	const [singleXHigh] = toBaseModels(["gemini-4-hydrogen-xhigh"]);
+	assert.equal(singleXHigh.id, "gemini-4-hydrogen");
+	assert.equal(singleXHigh.name, "Gemini 4 Hydrogen");
+	assert.equal(singleXHigh.contextWindow, 1_048_576);
+	assert.deepEqual(singleXHigh.effortLevels, ["xhigh"]);
+});
+
 test("bundled fallback names only models the CLI currently offers", () => {
 	const ids = BUNDLED_MODELS.map((model) => model.id);
 	assert.equal(
@@ -187,23 +269,81 @@ test("bundled fallback names only models the CLI currently offers", () => {
 		"stale gemini-3.5-flash variants must not remain in the fallback",
 	);
 	assert.ok(
+		ids.includes("gemini-4-hydrogen-high") &&
+			ids.includes("gemini-4-hydrogen-xhigh") &&
+			ids.includes("gemini-4-hydrogen-medium") &&
+			ids.includes("gemini-4-hydrogen-low"),
+		"current gemini-4-hydrogen family must be in the fallback",
+	);
+	assert.ok(
+		ids.includes("gemini-pro-orchestrator-g1-pro"),
+		"current gemini-pro-orchestrator-g1-pro must be in the fallback",
+	);
+	assert.ok(
 		ids.includes("gemini-3.8-flash-high") &&
 			ids.includes("gemini-3.8-flash-medium") &&
 			ids.includes("gemini-3.8-flash-low"),
 		"current gemini-3.8-flash family must be in the fallback",
 	);
-	const families = toBaseModels(ids).map((model) => model.id);
+	assert.ok(
+		ids.includes("claude-opus-5-5-high") &&
+			ids.includes("claude-opus-5-5-medium") &&
+			ids.includes("claude-opus-5-5-low"),
+		"current claude-opus-5-5 family must be in the fallback",
+	);
+	assert.ok(
+		ids.includes("claude-sonnet-5-5-high") &&
+			ids.includes("claude-sonnet-5-5-medium") &&
+			ids.includes("claude-sonnet-5-5-low"),
+		"current claude-sonnet-5-5 family must be in the fallback",
+	);
+	assert.equal(
+		ids.some((id) => id.includes("4-6")),
+		false,
+		"stale claude 4.6 variants must not remain in the fallback",
+	);
+	const collapsed = toBaseModels(ids);
+	const families = collapsed.map((model) => model.id);
+	assert.ok(families.includes("gemini-4-argon"));
+	assert.ok(families.includes("gemini-4-hydrogen"));
+	assert.ok(families.includes("gemini-pro-orchestrator-g1-pro"));
 	assert.ok(families.includes("gemini-3.8-flash"));
-	assert.ok(families.includes("gemini-3.7-flash"));
-	assert.ok(families.includes("gemini-3.6-flash"));
-	assert.ok(families.includes("gemini-3.1-pro"));
-	assert.ok(families.includes("claude-sonnet-4-6"));
-	assert.ok(families.includes("claude-opus-4-6-thinking"));
+	assert.ok(families.includes("claude-sonnet-5-5"));
+	assert.ok(families.includes("claude-opus-5-5"));
 	assert.ok(families.includes("gpt-oss-120b"));
 	assert.equal(families.some((id) => id.includes("gemini-3.5")), false);
-	const flash = toBaseModels(ids).find((model) => model.id === "gemini-3.8-flash");
+	assert.equal(
+		families.some((id) => id.includes("gemini-3.7-flash") || id.includes("gemini-3.6-flash") || id.includes("gemini-3.1-pro")),
+		false,
+		"gemini families the CLI no longer offers must not remain in the fallback",
+	);
+	const flash = collapsed.find((model) => model.id === "gemini-3.8-flash");
 	assert.equal(flash?.name, "Gemini 3.8 Flash");
 	assert.deepEqual(new Set(flash?.effortLevels), new Set(["high", "medium", "low"]));
+	const hydrogen = collapsed.find((model) => model.id === "gemini-4-hydrogen");
+	assert.equal(hydrogen?.name, "Gemini 4 Hydrogen");
+	assert.equal(hydrogen?.contextWindow, 1_048_576);
+	assert.deepEqual(new Set(hydrogen?.effortLevels), new Set(["xhigh", "high", "medium", "low"]));
+	const orchestrator = collapsed.find((model) => model.id === "gemini-pro-orchestrator-g1-pro");
+	assert.equal(orchestrator?.name, "Orchestrator (Argon)");
+	assert.equal(orchestrator?.contextWindow, 1_048_576);
+	assert.equal(orchestrator?.effortLevels, undefined);
+});
+
+test("bundled Claude 5.5 entries carry the 1M context window", () => {
+	const families = toBaseModels(BUNDLED_MODELS.map((model) => model.id));
+	for (const id of ["claude-opus-5-5", "claude-sonnet-5-5"]) {
+		const model = families.find((family) => family.id === id);
+		assert.ok(model, `expected the ${id} family`);
+		assert.equal(
+			model.contextWindow,
+			1_048_576,
+			`${id} must keep the 1M window instead of the retired 200k one`,
+		);
+		assert.deepEqual(new Set(model.effortLevels), new Set(["high", "medium", "low"]));
+	}
+	const gptOss = families.find((family) => family.id === "gpt-oss-120b");
+	assert.equal(gptOss?.contextWindow, 128_000, "gpt-oss-120b keeps its own window");
 });
 
 test("discoverModels splits tab-separated agy models lines into clean ids", async () => {
@@ -227,6 +367,154 @@ test("discoverModels splits tab-separated agy models lines into clean ids", asyn
 			assert.equal(extra.id.includes("extra-column"), false);
 		}),
 	);
+});
+
+const CURRENT_MODELS_SCRIPT = `
+if (process.argv[2] === "models") {
+  process.stdout.write([
+    "gemini-4-argon-medium\\tGemini 4 Argon (Medium)",
+    "gemini-4-argon-high\\tGemini 4 Argon (High)",
+    "gemini-4-argon-low\\tGemini 4 Argon (Low)",
+    "gemini-4-hydrogen-high\\tGemini 4 Hydrogen (High)",
+    "gemini-4-hydrogen-xhigh\\tGemini 4 Hydrogen (XHigh)",
+    "gemini-4-hydrogen-medium\\tGemini 4 Hydrogen (Medium)",
+    "gemini-4-hydrogen-low\\tGemini 4 Hydrogen (Low)",
+    "gemini-pro-orchestrator-g1-pro\\tOrchestrator (Argon)",
+    "gemini-3.8-flash-high\\tGemini 3.8 Flash (High)",
+    "gemini-3.8-flash-medium\\tGemini 3.8 Flash (Medium)",
+    "gemini-3.8-flash-low\\tGemini 3.8 Flash (Low)",
+  ].join("\\n") + "\\n");
+} else {
+  process.stdout.write("agy 1.5.9\\n");
+}
+`;
+
+test("discoverModels parses xhigh and non-effort models from agy models output", async () => {
+	await withClearedModels(() =>
+		withFakeAgy(CURRENT_MODELS_SCRIPT, async () => {
+			const { models, error } = await discoverModels({ forceDiscovery: true });
+			assert.equal(error, undefined);
+			const hydrogen = models.find((model) => model.id === "gemini-4-hydrogen");
+			assert.ok(hydrogen, "expected collapsed gemini-4-hydrogen");
+			assert.equal(hydrogen.name, "Gemini 4 Hydrogen");
+			assert.deepEqual(new Set(hydrogen.effortLevels), new Set(["xhigh", "high", "medium", "low"]));
+			const orchestrator = models.find((model) => model.id === "gemini-pro-orchestrator-g1-pro");
+			assert.ok(orchestrator, "expected gemini-pro-orchestrator-g1-pro");
+			assert.equal(orchestrator.name, "Orchestrator (Argon)");
+			assert.equal(orchestrator.effortLevels, undefined);
+			assert.equal(agySlugForLevel("gemini-4-hydrogen", "xhigh"), "gemini-4-hydrogen-xhigh");
+			assert.equal(agySlugForLevel("gemini-4-argon", "xhigh"), "gemini-4-argon-high");
+			assert.equal(agySlugForLevel("gemini-pro-orchestrator-g1-pro", "xhigh"), "gemini-pro-orchestrator-g1-pro");
+		}),
+	);
+});
+
+test("agyPiExtension registers thinkingLevelMap with xhigh only where supported and resolves slugs", async () => {
+	const { getSupportedThinkingLevels } = await import("@earendil-works/pi-ai");
+	await withClearedModels(() => {
+		let providerConfig;
+		agyPiExtension({
+			registerProvider(_id, config) {
+				providerConfig = config;
+			},
+			registerCommand() {},
+			on() {},
+		});
+		assert.ok(providerConfig, "extension must register provider");
+
+		const hydrogen = providerConfig.models.find((m) => m.id === "gemini-4-hydrogen");
+		assert.ok(hydrogen, "expected gemini-4-hydrogen in registered provider models");
+		assert.equal(hydrogen.name, "Gemini 4 Hydrogen (Agy)");
+		assert.equal(hydrogen.reasoning, true);
+		assert.deepEqual(hydrogen.thinkingLevelMap, {
+			minimal: null,
+			low: "low",
+			medium: "medium",
+			high: "high",
+			xhigh: "xhigh",
+		});
+		assert.deepEqual(getSupportedThinkingLevels(hydrogen), ["off", "low", "medium", "high", "xhigh"]);
+
+		const argon = providerConfig.models.find((m) => m.id === "gemini-4-argon");
+		assert.ok(argon, "expected gemini-4-argon in registered provider models");
+		assert.equal(argon.reasoning, true);
+		assert.deepEqual(argon.thinkingLevelMap, {
+			minimal: null,
+			low: "low",
+			medium: "medium",
+			high: "high",
+			xhigh: null,
+		});
+		assert.deepEqual(getSupportedThinkingLevels(argon), ["off", "low", "medium", "high"]);
+
+		const gptOss = providerConfig.models.find((m) => m.id === "gpt-oss-120b");
+		assert.ok(gptOss, "expected gpt-oss-120b in registered provider models");
+		assert.deepEqual(gptOss.thinkingLevelMap, {
+			minimal: null,
+			low: null,
+			medium: "medium",
+			high: null,
+			xhigh: null,
+		});
+		assert.deepEqual(getSupportedThinkingLevels(gptOss), ["off", "medium"]);
+
+		const orchestrator = providerConfig.models.find((m) => m.id === "gemini-pro-orchestrator-g1-pro");
+		assert.ok(orchestrator, "expected gemini-pro-orchestrator-g1-pro in registered provider models");
+		assert.equal(orchestrator.name, "Orchestrator (Argon) (Agy)");
+		assert.equal(orchestrator.reasoning, false);
+		assert.equal(orchestrator.thinkingLevelMap, undefined);
+		assert.deepEqual(getSupportedThinkingLevels(orchestrator), ["off"]);
+
+		assert.equal(agySlugForLevel("gemini-4-hydrogen", "xhigh"), "gemini-4-hydrogen-xhigh");
+		assert.equal(agySlugForLevel("gemini-4-hydrogen", "max"), "gemini-4-hydrogen-xhigh");
+		assert.equal(agySlugForLevel("gemini-4-hydrogen", "high"), "gemini-4-hydrogen-high");
+		assert.equal(agySlugForLevel("gemini-4-hydrogen", "medium"), "gemini-4-hydrogen-medium");
+		assert.equal(agySlugForLevel("gemini-4-hydrogen", "low"), "gemini-4-hydrogen-low");
+		assert.equal(agySlugForLevel("gemini-4-hydrogen", "minimal"), "gemini-4-hydrogen-low");
+		assert.equal(agySlugForLevel("gemini-4-hydrogen", "off"), "gemini-4-hydrogen-low");
+		assert.equal(agySlugForLevel("gemini-4-hydrogen", undefined), "gemini-4-hydrogen-low");
+		assert.equal(agySlugForLevel("gemini-4-argon", "xhigh"), "gemini-4-argon-high");
+		assert.equal(agySlugForLevel("gpt-oss-120b", "xhigh"), "gpt-oss-120b-medium");
+		assert.equal(agySlugForLevel("gemini-pro-orchestrator-g1-pro", "xhigh"), "gemini-pro-orchestrator-g1-pro");
+	});
+});
+
+test("streamAgy forwards resolved -xhigh and non-effort model slugs to the CLI", async () => {
+	const recordedFile = join(tmpdir(), `agy-pi-slug-${Date.now()}-${Math.random().toString(36).slice(2)}.json`);
+	try {
+		await withClearedModels(async () => {
+			agyPiExtension({
+				registerProvider() {},
+				registerCommand() {},
+				on() {},
+			});
+
+			for (const [modelId, reasoning, expectedSlug] of [
+				["gemini-4-hydrogen", "xhigh", "gemini-4-hydrogen-xhigh"],
+				["gemini-4-argon", "xhigh", "gemini-4-argon-high"],
+				["gemini-pro-orchestrator-g1-pro", "high", "gemini-pro-orchestrator-g1-pro"],
+			]) {
+				const events = await withFakeAgy(
+					`require("fs").writeFileSync(${JSON.stringify(recordedFile)}, JSON.stringify(process.argv.slice(2))); process.stdout.write("ok");`,
+					() =>
+						collectEvents(
+							streamAgy(
+								{ ...fakeModel(), id: modelId },
+								{ messages: [{ role: "user", content: "hi", timestamp: 1 }] },
+								{ reasoning },
+							),
+						),
+				);
+				assert.equal(events.at(-1)?.type, "done");
+				const argv = JSON.parse(readFileSync(recordedFile, "utf8"));
+				assert.deepEqual(argv, ["--model", expectedSlug, "-p", "USER:\nhi"]);
+			}
+		});
+	} finally {
+		try {
+			rmSync(recordedFile, { force: true });
+		} catch { /* best-effort cleanup */ }
+	}
 });
 
 test("agyArgs pins --model on the argv path with -p", () => {
@@ -439,5 +727,206 @@ test("streamAgy emits actionable setup guidance and leaves no stranded timer whe
 		assert.ok(!text.includes("No response from agy."));
 	} finally {
 		restoreEnv("AGY_PI_BIN", previousBin);
+	}
+});
+
+test("panel distinguishes registered models from a new catalog pending reload", async () => {
+	await withClearedModels(() => withFakeAgy(
+		'if (process.argv[2] === "models") process.stdout.write("new-model\\tNew Model\\n");',
+		async () => {
+			let command;
+			let registeredCount;
+			agyPiExtension({
+				registerProvider(_id, config) { registeredCount = config.models.length; },
+				registerCommand(_name, config) { command = config; },
+				on() {},
+			});
+			assert.ok(registeredCount > 1);
+			await command.handler("update", { ui: { notify() {} } });
+			const choices = ["Models (registered)", "Back", "Configuration (source presence)", "Close"];
+			const menus = [];
+			await command.handler("", {
+				mode: "tui",
+				hasUI: true,
+				ui: { async select(title, options) { menus.push(options); return title !== "agy-pi (read-only)" && options.includes("Next") ? "Next" : choices.shift(); } },
+			});
+			const text = menus.map((options) => options[0]?.startsWith("• ") ? options[0].slice(2) : "").join("");
+			assert.match(text, new RegExp(`Registered models: ${registeredCount}`));
+			assert.match(text, /Latest discovered models: 1 \(requires \/reload\)/);
+			assert.match(text, /Latest catalog source: CLI discovery \(requires \/reload\)/);
+			assert.doesNotMatch(text, /new-model/);
+		},
+	));
+});
+
+test("bare /agy-pi shows only read-only counts/status and keeps explicit commands unchanged", async () => {
+	const previousBin = process.env.AGY_PI_BIN;
+	const previousModels = process.env.AGY_PI_MODELS;
+	const adversarialSecret = "sk-ABC123";
+	const ordinarySecret = "ordinary-looking-model-secret";
+	const adversarialUrl = "https://user:password@example.invalid/private?token=raw-secret";
+	const adversarialEmail = "person@example.invalid";
+	const userPathModelId = "opencode/alice.smith";
+	const adversarialJwt = "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJzZWNyZXQifQ.signature";
+	const adversarialAnsi = "\u001b[31mansi-secret\u001b[0m";
+	process.env.AGY_PI_BIN = "/tmp/agy-panel-user@example.invalid/bin";
+	process.env.AGY_PI_MODELS = [
+		"safe-panel-model",
+		adversarialSecret,
+		ordinarySecret,
+		adversarialUrl,
+		adversarialEmail,
+		userPathModelId,
+		adversarialJwt,
+		adversarialAnsi,
+		"credential-token-value",
+	].join(",");
+
+	try {
+		let command;
+		let providerRegistrations = 0;
+		const sessionHandlers = [];
+		const pi = {
+			registerProvider() {
+				providerRegistrations += 1;
+			},
+			registerCommand(_name, config) {
+				command = config;
+			},
+			on(event, handler) {
+				if (event === "session_start") sessionHandlers.push(handler);
+			},
+		};
+		agyPiExtension(pi);
+		assert.ok(command, "extension should register /agy-pi");
+		assert.equal(providerRegistrations, 1);
+		assert.equal(sessionHandlers.length, 1);
+
+		const selections = [];
+		const panelChoices = [
+			"Provider status",
+			"Back",
+			"Configuration (source presence)",
+			"Back",
+			"Models (registered)",
+			"Back",
+			"Help / navigation",
+			"Back",
+			"Close",
+		];
+		const panelContext = {
+			mode: "tui",
+			hasUI: true,
+			ui: {
+				async select(title, options) {
+					selections.push({ title, options });
+					return title !== "agy-pi (read-only)" && options.includes("Next") ? "Next" : panelChoices.shift();
+				},
+				notify() {
+					throw new Error("the read-only panel must not notify");
+				},
+			},
+		};
+
+		await command.handler("", panelContext);
+		assert.ok(selections.length > 21);
+		assert.equal(panelChoices.length, 0);
+		assert.deepEqual(selections[0].options, [
+			"Provider status",
+			"Configuration (source presence)",
+			"Models (registered)",
+			"Help / navigation",
+			"Close",
+		]);
+		const panelText = JSON.stringify(selections);
+		const detailText = selections.map(({ options }) => options[0]?.startsWith("• ") ? options[0].slice(2) : "").join("");
+		assert.equal(panelText.includes(adversarialSecret), false);
+		assert.equal(panelText.includes(ordinarySecret), false);
+		assert.equal(panelText.includes(adversarialUrl), false);
+		assert.equal(panelText.includes(adversarialEmail), false);
+		assert.equal(panelText.includes(userPathModelId), false);
+		assert.equal(panelText.includes(adversarialJwt), false);
+		assert.equal(panelText.includes(adversarialAnsi), false);
+		assert.equal(panelText.includes("safe-panel-model"), false);
+		assert.equal(panelText.includes("/tmp/agy-panel-user@example.invalid/bin"), false);
+		assert.match(panelText, /Registered models: \d+/);
+		assert.match(detailText, /CLI model availability not checked/);
+		assert.equal(providerRegistrations, 1, "panel selection must not update provider registration");
+
+		let detailCancelledSelects = 0;
+		const detailCancellationChoices = ["Provider status", undefined];
+		await command.handler("", {
+			mode: "tui",
+			hasUI: true,
+			ui: {
+				async select() {
+					detailCancelledSelects += 1;
+					return detailCancellationChoices.shift();
+				},
+				notify() {
+					throw new Error("cancelling the detail must not notify");
+				},
+			},
+		});
+		assert.equal(detailCancelledSelects, 2);
+
+		let cancelledSelects = 0;
+		await command.handler("", {
+			mode: "tui",
+			hasUI: true,
+			ui: {
+				async select() {
+					cancelledSelects += 1;
+					return undefined;
+				},
+				notify() {
+					throw new Error("cancelling the panel must not notify");
+				},
+			},
+		});
+		assert.equal(cancelledSelects, 1);
+
+		let nonTuiSelects = 0;
+		const nonTuiNotifications = [];
+		await command.handler("", {
+			mode: "print",
+			hasUI: false,
+			ui: {
+				async select() {
+					nonTuiSelects += 1;
+					throw new Error("non-TUI bare command must not open the panel");
+				},
+				notify(message) {
+					nonTuiNotifications.push(message);
+				},
+			},
+		});
+		assert.equal(nonTuiSelects, 0);
+		assert.ok(nonTuiNotifications.length > 0);
+
+		let explicitSelects = 0;
+		const explicitNotifications = [];
+		await command.handler("help", {
+			mode: "tui",
+			hasUI: true,
+			ui: {
+				async select() {
+					explicitSelects += 1;
+					throw new Error("explicit subcommands must not open the panel");
+				},
+				notify(message) {
+					explicitNotifications.push(message);
+				},
+			},
+		});
+		assert.equal(explicitSelects, 0);
+		assert.deepEqual(explicitNotifications, [
+			"Usage: /agy-pi [status|models|test|update|help]",
+			"Set AGY_PI_BIN to override the agy executable.",
+			"Set AGY_PI_MODELS to register a custom comma-separated model list.",
+		]);
+	} finally {
+		restoreEnv("AGY_PI_BIN", previousBin);
+		restoreEnv("AGY_PI_MODELS", previousModels);
 	}
 });

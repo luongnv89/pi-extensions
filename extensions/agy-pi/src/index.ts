@@ -34,26 +34,30 @@ export type CliStatus = {
 const MAX_ARGV_PROMPT_BYTES = 100_000;
 
 // Bundled model list matching `agy models` output. Effort variants
-// (-high/-medium/-low) are collapsed into one base model per family whose
+// (-xhigh/-high/-medium/-low) are collapsed into one base model per family whose
 // thinking level picks the slug at request time.
 function bundledModel(id: string, name: string, contextWindow = 1_048_576): AgyModelInfo {
   return { id, name, contextWindow, maxTokens: DEFAULT_MAX_TOKENS, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 } };
 }
 
 export const BUNDLED_MODELS: AgyModelInfo[] = [
+  bundledModel("gemini-4-argon-high", "Gemini 4 Argon"),
+  bundledModel("gemini-4-argon-medium", "Gemini 4 Argon"),
+  bundledModel("gemini-4-argon-low", "Gemini 4 Argon"),
+  bundledModel("gemini-4-hydrogen-high", "Gemini 4 Hydrogen"),
+  bundledModel("gemini-4-hydrogen-xhigh", "Gemini 4 Hydrogen"),
+  bundledModel("gemini-4-hydrogen-medium", "Gemini 4 Hydrogen"),
+  bundledModel("gemini-4-hydrogen-low", "Gemini 4 Hydrogen"),
+  bundledModel("gemini-pro-orchestrator-g1-pro", "Orchestrator (Argon)"),
   bundledModel("gemini-3.8-flash-high", "Gemini 3.8 Flash"),
   bundledModel("gemini-3.8-flash-medium", "Gemini 3.8 Flash"),
   bundledModel("gemini-3.8-flash-low", "Gemini 3.8 Flash"),
-  bundledModel("gemini-3.7-flash-high", "Gemini 3.7 Flash"),
-  bundledModel("gemini-3.7-flash-medium", "Gemini 3.7 Flash"),
-  bundledModel("gemini-3.7-flash-low", "Gemini 3.7 Flash"),
-  bundledModel("gemini-3.6-flash-high", "Gemini 3.6 Flash"),
-  bundledModel("gemini-3.6-flash-medium", "Gemini 3.6 Flash"),
-  bundledModel("gemini-3.6-flash-low", "Gemini 3.6 Flash"),
-  bundledModel("gemini-3.1-pro-high", "Gemini 3.1 Pro"),
-  bundledModel("gemini-3.1-pro-low", "Gemini 3.1 Pro"),
-  bundledModel("claude-sonnet-4-6", "Claude Sonnet 4.6 (Thinking)", 200_000),
-  bundledModel("claude-opus-4-6-thinking", "Claude Opus 4.6 (Thinking)", 200_000),
+  bundledModel("claude-opus-5-5-high", "Claude Opus 5.5"),
+  bundledModel("claude-opus-5-5-medium", "Claude Opus 5.5"),
+  bundledModel("claude-opus-5-5-low", "Claude Opus 5.5"),
+  bundledModel("claude-sonnet-5-5-high", "Claude Sonnet 5.5"),
+  bundledModel("claude-sonnet-5-5-medium", "Claude Sonnet 5.5"),
+  bundledModel("claude-sonnet-5-5-low", "Claude Sonnet 5.5"),
   bundledModel("gpt-oss-120b-medium", "GPT-OSS 120B", 128_000),
 ];
 
@@ -65,13 +69,24 @@ export interface AgyModelInfo {
   cost: { input: number; output: number; cacheRead: number; cacheWrite: number };
   reasoning?: boolean;
   image?: boolean;
-  /** Reasoning-effort variants exposed by agy for this family (e.g. low/medium/high). */
+  /** Reasoning-effort variants exposed by agy for this family (e.g. low/medium/high/xhigh). */
   effortLevels?: string[];
 }
 
 let registeredModels: AgyModelInfo[] = [];
 let lastDiscoveryTime: number | undefined;
 let lastDiscoveryError: string | undefined;
+let lastCliStatus: CliStatus | undefined;
+let providerRegisteredCount = 0;
+let providerRegisteredSource: "environment override" | "bundled catalog" = "bundled catalog";
+let catalogPendingReload = false;
+
+const AGY_PANEL_STATUS = "Provider status";
+const AGY_PANEL_CONFIG = "Configuration (source presence)";
+const AGY_PANEL_MODELS = "Models (registered)";
+const AGY_PANEL_HELP = "Help / navigation";
+const AGY_PANEL_BACK = "Back";
+const AGY_PANEL_CLOSE = "Close";
 
 export function agyBin(): string {
   return process.env.AGY_PI_BIN?.trim() || "agy";
@@ -101,7 +116,7 @@ function modelDisplayName(model: string): string {
 }
 
 function effortOf(id: string): string | undefined {
-  return id.match(/-(high|medium|low)$/)?.[1];
+  return id.match(/-(xhigh|high|medium|low)$/)?.[1];
 }
 
 function baseIdOf(id: string): string {
@@ -110,7 +125,7 @@ function baseIdOf(id: string): string {
 }
 
 function stripEffortName(name: string): string {
-  return name.replace(/\s+\((High|Medium|Low)\)$/i, "").trim();
+  return name.replace(/\s+\((XHigh|High|Medium|Low)\)$/i, "").trim();
 }
 
 function bundledForBase(baseId: string): AgyModelInfo | undefined {
@@ -137,7 +152,7 @@ export function parseAgyModelsOutput(stdout: string): Array<{ id: string; name?:
 
 export type AgyModelRef = string | { id: string; name?: string };
 
-/** Collapse -high/-medium/-low variant ids into one base model per family. */
+/** Collapse -xhigh/-high/-medium/-low variant ids into one base model per family. */
 export function toBaseModels(refs: AgyModelRef[]): AgyModelInfo[] {
   const groups = new Map<string, { levels: Set<string>; bundled?: AgyModelInfo; name?: string }>();
   const seen = new Set<string>();
@@ -168,23 +183,26 @@ export function toBaseModels(refs: AgyModelRef[]): AgyModelInfo[] {
   }));
 }
 
-const EFFORT_ORDER = ["low", "medium", "high"];
+const EFFORT_ORDER = ["low", "medium", "high", "xhigh"];
 
 /**
  * Resolve the agy model slug for a request. Base families with effort
  * variants get `-<level>` appended based on the selected thinking level;
- * off/minimal map to low and xhigh maps to high.
+ * off/minimal map to low, max maps to xhigh, and unavailable levels clamp to
+ * the nearest available effort level (ties go lower).
  */
 export function agySlugForLevel(modelId: string, level?: string): string {
   const info = registeredModels.find((m) => m.id === modelId);
   const levels = info?.effortLevels ?? [];
   if (!levels.length) return modelId;
   let want =
-    level === "high" || level === "xhigh"
-      ? "high"
-      : level === "medium"
-        ? "medium"
-        : "low"; // low, minimal, off, or unset -> cheapest
+    level === "xhigh" || level === "max"
+      ? "xhigh"
+      : level === "high"
+        ? "high"
+        : level === "medium"
+          ? "medium"
+          : "low"; // low, minimal, off, or unset -> cheapest
   if (!levels.includes(want)) {
     // Clamp to the nearest available effort level (ties go lower).
     const wantIdx = EFFORT_ORDER.indexOf(want);
@@ -536,10 +554,10 @@ function setEstimatedUsage(
 const ALL_LEVELS = ["minimal", "low", "medium", "high", "xhigh"] as const;
 
 /**
- * Families with effort variants (effortLevels) expose low/medium/high as
- * thinking levels; agySlugForLevel translates the selected level back to the
- * -low/-medium/-high slug at request time. Claude and GPT-OSS models accept
- * low/medium/high too; minimal is mapped to low.
+ * Families with effort variants (effortLevels) expose low/medium/high/xhigh as
+ * thinking levels when available; agySlugForLevel translates the selected level
+ * back to the -low/-medium/-high/-xhigh slug at request time. Claude and
+ * GPT-OSS models accept low/medium/high too; minimal is mapped to low.
  */
 function thinkingConfig(model: AgyModelInfo): {
   reasoning: boolean;
@@ -550,7 +568,7 @@ function thinkingConfig(model: AgyModelInfo): {
     const map = Object.fromEntries(
       ALL_LEVELS.map((l) => [
         l,
-        l === "minimal" || l === "xhigh"
+        l === "minimal"
           ? null
           : available.has(l)
             ? l
@@ -589,6 +607,115 @@ function providerModel(model: AgyModelInfo) {
   };
 }
 
+function panelEnvState(name: string): string {
+  return process.env[name]?.trim() ? "set" : "default";
+}
+
+function panelCliState(): string {
+  if (!lastCliStatus) return "not checked";
+  return lastCliStatus.ok ? "available" : "unavailable";
+}
+
+function panelProviderStatusLines(): string[] {
+  return [
+    `Provider: ${PROVIDER_ID}`,
+    `agy CLI: ${panelCliState()}`,
+    "Authentication: delegated to agy CLI (contents not inspected)",
+    `Registered models: ${providerRegisteredCount}`,
+    `Discovery: ${lastDiscoveryError ? "last attempt failed (details hidden)" : lastDiscoveryTime ? "ready" : "not attempted"}`,
+  ];
+}
+
+function panelConfigurationLines(): string[] {
+  return [
+    `AGY_PI_BIN: ${panelEnvState("AGY_PI_BIN")}`,
+    `AGY_PI_MODELS: ${panelEnvState("AGY_PI_MODELS")}`,
+    "Credentials: managed externally by agy CLI (contents not read)",
+    `Registered model source: ${providerRegisteredSource}`,
+    ...(catalogPendingReload ? [`Latest catalog source: ${panelEnvState("AGY_PI_MODELS") === "set" ? "environment override" : "CLI discovery"} (requires /reload)`] : []),
+  ];
+}
+
+function panelModelLines(): string[] {
+  return [
+    `Registered models: ${providerRegisteredCount}`,
+    ...(catalogPendingReload ? [`Latest discovered models: ${registeredModels.length} (requires /reload)`] : []),
+    "Availability: registered in the Pi provider; CLI model availability not checked",
+    "Registered count does not prove that the CLI can serve every model.",
+  ];
+}
+
+function panelHelpLines(): string[] {
+  return [
+    "Read-only view: no refresh, update, test, login, model calls, or configuration edits.",
+    "Use Up/Down to navigate and Enter to inspect a section.",
+    "Use Back to return to the sections, or Close/Escape to leave the panel.",
+    "Explicit /agy-pi status, models, test, update, and help commands are unchanged.",
+  ];
+}
+
+export async function showAgyPanelList(ctx: any, title: string, lines: string[]): Promise<string | undefined> {
+  // Keep each ASCII detail to at most two selector rows at 40 columns.
+  const records = (lines.length ? lines : ["No details available."]).flatMap((line) =>
+    line ? Array.from({ length: Math.ceil(line.length / 40) }, (_, index) => line.slice(index * 40, (index + 1) * 40)) : [""],
+  );
+  let page = 0;
+  while (true) {
+    const detail = `• ${records[page]}`;
+    const options = [
+      detail,
+      ...(page > 0 ? ["Previous"] : []),
+      ...(page < records.length - 1 ? ["Next"] : []),
+      AGY_PANEL_BACK,
+      AGY_PANEL_CLOSE,
+    ];
+    const counter = ` (${page + 1}/${records.length})`;
+    let heading = title;
+    if (heading.length + counter.length > 38) heading = heading.replace(/\s+\([^()]*\)$/u, "");
+    if (heading.length + counter.length > 38) heading = heading.slice(0, Math.min(30, 38 - counter.length));
+    const choice = await ctx.ui.select(`${heading}${counter}`, options);
+    if (choice === undefined || choice === AGY_PANEL_CLOSE || choice === AGY_PANEL_BACK) return choice;
+    if (choice === "Previous" && page > 0) page -= 1;
+    if (choice === "Next" && page < records.length - 1) page += 1;
+  }
+}
+
+async function showAgyPanel(ctx: any): Promise<void> {
+  while (true) {
+    const choice = await ctx.ui.select("agy-pi (read-only)", [
+      AGY_PANEL_STATUS,
+      AGY_PANEL_CONFIG,
+      AGY_PANEL_MODELS,
+      AGY_PANEL_HELP,
+      AGY_PANEL_CLOSE,
+    ]);
+    if (choice === undefined || choice === AGY_PANEL_CLOSE) return;
+
+    if (choice === AGY_PANEL_STATUS) {
+      const detailChoice = await showAgyPanelList(ctx, "agy-pi provider status", panelProviderStatusLines());
+      if (detailChoice === undefined || detailChoice === AGY_PANEL_CLOSE) return;
+      continue;
+    }
+    if (choice === AGY_PANEL_CONFIG) {
+      const detailChoice = await showAgyPanelList(ctx, "agy-pi configuration (source presence)", panelConfigurationLines());
+      if (detailChoice === undefined || detailChoice === AGY_PANEL_CLOSE) return;
+      continue;
+    }
+    if (choice === AGY_PANEL_MODELS) {
+      const detailChoice = await showAgyPanelList(ctx, "agy-pi models (registered)", panelModelLines());
+      if (detailChoice === undefined || detailChoice === AGY_PANEL_CLOSE) return;
+      continue;
+    }
+    if (choice === AGY_PANEL_HELP) {
+      const detailChoice = await showAgyPanelList(ctx, "agy-pi help / navigation", panelHelpLines());
+      if (detailChoice === undefined || detailChoice === AGY_PANEL_CLOSE) return;
+      continue;
+    }
+
+    return;
+  }
+}
+
 function statusLines(): string[] {
   const lines = [
     `Provider: ${PROVIDER_ID}`,
@@ -604,7 +731,7 @@ function statusLines(): string[] {
     lines.push(`  - ${PROVIDER_ID}/${model.id} (${model.name})`);
   }
   lines.push("");
-  lines.push("Set AGY_PI_MODELS=\"gemini-3.6-flash-high,gpt-oss-120b-medium\" to use specific models.");
+  lines.push('Set AGY_PI_MODELS="gemini-3.8-flash-high,gpt-oss-120b-medium" to use specific models.');
   lines.push("Run /agy-pi update to refresh the model list.");
   return lines;
 }
@@ -615,8 +742,12 @@ export default function agyPiExtension(pi: ExtensionAPI) {
   // resolves after session replacement and makes the extension ctx stale
   // (registerProvider throws "ctx is stale"), so the provider never loads.
   // Use /agy-pi update (+ /reload) to pick up freshly discovered models.
-  const modelIds = configuredModels() ?? BUNDLED_MODELS.map((m) => m.id);
+  const configured = configuredModels();
+  const modelIds = configured ?? BUNDLED_MODELS.map((m) => m.id);
   registeredModels = toBaseModels(modelIds);
+  providerRegisteredCount = registeredModels.length;
+  providerRegisteredSource = configured ? "environment override" : "bundled catalog";
+  catalogPendingReload = false;
 
   pi.registerProvider(PROVIDER_ID, {
     name: "Agy",
@@ -637,7 +768,8 @@ export default function agyPiExtension(pi: ExtensionAPI) {
   );
 
   pi.on("session_start", async (_event: any, ctx: any) => {
-    const cliStatus = await checkAgyStatus();
+    lastCliStatus = await checkAgyStatus();
+    const cliStatus = lastCliStatus;
     if (!cliStatus.ok) {
       ctx.ui.notify(
         `agy-pi: ${setupGuidance(cliStatus.detail ?? cliStatus.summary)}`,
@@ -654,7 +786,13 @@ export default function agyPiExtension(pi: ExtensionAPI) {
   pi.registerCommand("agy-pi", {
     description: "Agy CLI bridge status and setup help",
     handler: async (args: string, ctx: any) => {
-      const sub = args.trim().split(/\s+/).filter(Boolean)[0] ?? "status";
+      const trimmedArgs = args.trim();
+      if (trimmedArgs.length === 0 && ctx.mode === "tui" && ctx.hasUI) {
+        await showAgyPanel(ctx);
+        return;
+      }
+
+      const sub = trimmedArgs.split(/\s+/).filter(Boolean)[0] ?? "status";
       if (sub === "status") {
         for (const line of statusLines()) ctx.ui.notify(line, "info");
         return;
@@ -663,13 +801,13 @@ export default function agyPiExtension(pi: ExtensionAPI) {
         for (const model of registeredModels)
           ctx.ui.notify(`${PROVIDER_ID}/${model.id}`, "info");
         ctx.ui.notify(
-          `Override with AGY_PI_MODELS="gemini-3.6-flash-high,claude-sonnet-4-6"`,
+          `Override with AGY_PI_MODELS="gemini-3.8-flash-high,claude-sonnet-5-5-high"`,
           "info",
         );
         return;
       }
       if (sub === "test") {
-        const testModel = registeredModels[0]?.id ?? BUNDLED_MODELS[0]?.id ?? "gemini-3.6-flash-high";
+        const testModel = registeredModels[0]?.id ?? BUNDLED_MODELS[0]?.id ?? "gemini-3.8-flash-high";
         ctx.ui.notify(
           `Run: pi -p --provider ${PROVIDER_ID} --model ${testModel} "Reply with exactly OK"`,
           "info",
@@ -680,6 +818,7 @@ export default function agyPiExtension(pi: ExtensionAPI) {
         const { models, time, error } = await discoverModels({ forceDiscovery: true });
         registeredModels = models;
         lastDiscoveryTime = time;
+        catalogPendingReload = !error && models.length > 0;
         for (const line of statusLines()) ctx.ui.notify(line, "info");
         ctx.ui.notify(
           "Run /reload to apply the refreshed model list to the provider.",

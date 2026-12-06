@@ -4,7 +4,7 @@
 
 # Extend Pi with models, status, and tools — one command each
 
-A curated collection of **12 extensions, 1 skill, and 4 themes** for
+A curated collection of **13 extensions, 1 skill, and 8 themes** for
 [Pi Coding Agent](https://github.com/earendil-works/pi-coding-agent).
 Most install with a single `pi install npm:<name>`.
 
@@ -20,12 +20,12 @@ Find what you need, copy the install command, reload Pi (`/reload`).
 
 | Extension | What you get | Install |
 |---|---|---|
-| [claude-code-pi](extensions/claude-code-pi/README.md) | Claude models (`sonnet`, `opus`) via local `claude -p` | `pi install npm:claude-code-pi` |
+| [claude-code-pi](extensions/claude-code-pi/README.md) | Claude models (`sonnet`, `opus`, `fable`, `haiku`) via local `claude -p` | `pi install npm:claude-code-pi` |
 | [grok-pi](extensions/grok-pi/README.md) | Grok CLI models: Grok 4.6/4.5 | `pi install npm:grok-pi` |
 | [opencode-pi](extensions/opencode-pi/README.md) | Free OpenCode CLI models, no login required | `pi install npm:opencode-pi` |
 | [agy-pi](extensions/agy-pi/README.md) | agy CLI models (Gemini, Sonnet, GPT OSS), auto-discovered | `pi install npm:agy-pi` |
 | [cursor-pi](extensions/cursor-pi/README.md) | Cursor CLI models (`auto`, Composer, Codex…) via local `cursor-agent -p`, with install/auth verification | `pi install npm:cursor-pi` |
-| [9router-pi](extensions/9router-pi/README.md) | 9router gateway models via `/v1/models` discovery | `pi -e ./extensions/9router-pi` (not on npm) |
+| [9router-pi](extensions/9router-pi/README.md) | 9router gateway models via `/v1/models` discovery | `pi install npm:9router-pi` |
 
 ### Status & UI
 
@@ -33,13 +33,14 @@ Find what you need, copy the install command, reload Pi (`/reload`).
 |---|---|---|
 | [statusline-pi](extensions/statusline-pi/README.md) | Footer: git, PR, context window, tok/s, cost, CPU/MEM | `pi install npm:statusline-pi` |
 | [timestamp-pi](extensions/timestamp-pi/README.md) | Message timestamps + prompt-cache TTL countdown | `pi install npm:timestamp-pi` |
-| [subagents-pi](extensions/subagents-pi/README.md) | Fleet panel for managed subagents (context, TPS, model) | `pi -e ./extensions/subagents-pi` (not on npm) |
+| [subagents-pi](extensions/subagents-pi/README.md) | Fleet panel for managed subagents (context, TPS, model) | `pi install npm:subagents-pi` |
 
 ### Tools & automation
 
 | Extension | What you get | Install |
 |---|---|---|
 | [advisor-pi](extensions/advisor-pi/README.md) | `advisor` tool: strategic guidance from a stronger model | `pi install npm:advisor-pi` |
+| [pi-fusion](extensions/pi-fusion/README.md) | `delegate` tool: a persistent cheap sidekick agent, plus compaction-boundary model routing | `pi -e ./extensions/pi-fusion` (not on npm) |
 | [cache-warm](extensions/cache-warm/README.md) | Opt-in keep-alive pings that avoid prompt-cache misses | `pi install npm:cache-warm` |
 | [model-debugger](extensions/model-debugger/README.md) | Log all model requests/responses for provider debugging | `pi install npm:model-debugger` |
 
@@ -67,8 +68,9 @@ graph LR
 ```
 
 Provider extensions register a Pi provider backed by a local CLI; UI extensions
-hook the TUI footer and message rendering. Nothing sends extra data anywhere —
-each extension's README documents exactly what it does.
+hook the TUI footer and message rendering. Bare extension commands open settings
+panels in the terminal; provider panels show configuration without editing external
+files or credentials. Each extension's README documents its controls.
 
 ## Quick Start
 
@@ -87,7 +89,7 @@ pi install npm:advisor-pi   # then /reload in Pi
 Pin a version, install project-local, or try without installing:
 
 ```bash
-pi install npm:opencode-pi@1.1.4
+pi install npm:opencode-pi@1.5.0
 ```
 
 ```bash
@@ -248,7 +250,7 @@ Full setup: [extensions/advisor-pi/README.md](extensions/advisor-pi/README.md)
 <details>
 <summary><strong>claude-code-pi</strong> — claude-code-cli provider</summary>
 
-Registers the **`claude-code-cli`** provider so Pi can use Claude Code CLI model aliases such as `sonnet`, `opus`, and `fable`. Every model turn spawns the local `claude -p` command with the selected model; there is no Anthropic SDK, HTTP API, or built-in provider fallback.
+Registers the **`claude-code-cli`** provider so Pi can use Claude Code CLI model aliases such as `sonnet`, `opus`, `fable`, and `haiku`. Every model turn spawns the local `claude -p` command with the selected model; there is no Anthropic SDK, HTTP API, or built-in provider fallback.
 
 ![claude-code-pi — Claude Code CLI in Pi](assets/claude-code-pi.png)
 
@@ -293,10 +295,10 @@ Registers the **`opencode-cli`** provider so Pi can use free models exposed by t
 ![DeepSeek v4 flash free session](assets/pi-opencode-deepseek-4-flash.jpeg)
 
 ```bash
-pi --provider opencode-cli --model opencode/deepseek-v4-flash-free
+pi --provider opencode-cli --model opencode/deepseek-v4.1-flash-free
 ```
 
-**Commands:** `/opencode-pi status`, `/opencode-pi models`, `/opencode-pi test`, `/opencode-pi help`
+**Commands:** `/opencode-pi status`, `/opencode-pi models`, `/opencode-pi test`, `/opencode-pi update`, `/opencode-pi help`
 
 Full setup: [extensions/opencode-pi/README.md](extensions/opencode-pi/README.md)
 
@@ -310,7 +312,7 @@ Full setup: [extensions/opencode-pi/README.md](extensions/opencode-pi/README.md)
 Registers an **`agy`** provider so Pi can use models exposed by the
 [agy](https://github.com/earendil-works/agy) CLI — Gemini flash/pro variants,
 Claude Sonnet, GPT OSS, and more (`extensions/agy-pi/src/index.ts`). Models are
-auto-discovered from `agy models` output; effort variants (`-high`/`-medium`/`-low`)
+auto-discovered from `agy models` output; effort variants (`-xhigh`/`-high`/`-medium`/`-low`)
 collapse into a single base model, with effort chosen via Pi's thinking-level selector.
 
 Requires the `agy` CLI on `PATH` (`pip install agy-cli`) configured with your API keys.
@@ -374,6 +376,38 @@ pi install npm:timestamp-pi   # or: pi -e ./extensions/timestamp-pi
 ```
 
 **Commands:** `/timestamp-pi` — toggle timestamps and cache countdown
+
+</details>
+
+<details>
+<summary><strong>pi-fusion</strong> — two-agent sidekick harness</summary>
+
+A Pi take on [Devin Fusion](https://cognition.com/blog/devin-fusion). Adds a
+`delegate` tool backed by a **persistent nested Pi agent session** on a cheaper
+model: real tools, its own context, reused across delegations, so a follow-up
+answers from what the sidekick already learned instead of re-reading the repo.
+That persistence is the difference from an advisor-style tool, which re-ships
+context uncached on every call.
+
+The main agent is told to delegate and monitor while keeping the plan, the
+ambiguous calls, and the final review — and the sidekick is told to flag any
+ambiguity it had to resolve rather than guess. The sidekick runs with full coding
+tools by default and its nested session has **no approval prompts**, so it edits
+and runs commands unattended; `/fusion tools readonly` restricts it to
+`read, grep, find, ls` when you would rather apply every change yourself.
+
+Optional `/fusion routing on` re-evaluates the model assignment at each
+compaction — where the cache miss is already paid — stepping the sidekick up
+after repeated failures, then the main agent, then back down after a clean
+streak. Each delegation reports tokens, real cost, and an estimate of what those
+tokens would have cost on the main model.
+See [extensions/pi-fusion/README.md](extensions/pi-fusion/README.md).
+
+**Commands:** `/fusion status | sidekick | upgrade | frontier | tools | routing | restart | reset`
+
+```bash
+pi -e ./extensions/pi-fusion   # from a clone; npm "pi-fusion" is an unrelated package
+```
 
 </details>
 
@@ -453,6 +487,10 @@ Themes are automatically discovered from `~/.pi/agent/themes/`.
 | `neon-green` | Futuristic dark |
 | `neon-green-light` | Softer light variant |
 | `opencode` | OpenCode-branded |
+| `omarchy` | Minimal dark palette inspired by Arch Linux |
+| `aura` | Aura theme's purple/mint palette |
+| `synthwave-84` | Synthwave '84 neon |
+| `zed-dark` / `zed-light` | Port of Zed editor's default One Dark/One Light |
 
 Manual install from a clone:
 
@@ -488,7 +526,7 @@ pi-extensions/
 │   ├── subagents-pi/
 │   └── timestamp-pi/
 ├── skills/pi-delegator/         # SKILL.md + scripts + references
-├── themes/                      # neon-green.json, neon-green-light.json, omarchy.json, opencode.json
+├── themes/                      # aura.json, neon-green.json, neon-green-light.json, omarchy.json, opencode.json, synthwave-84.json, zed-dark.json, zed-light.json
 ├── scripts/                     # packaging guard + npm publish script
 ├── docs/                        # DEVELOPMENT.md, DECISIONS.md
 └── install.sh                   # one-command installer (--auto, --dry-run, ...)

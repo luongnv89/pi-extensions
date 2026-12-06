@@ -25,7 +25,7 @@ pi-extensions/
 │   └── opencode.json               # OpenCode-branded theme
 ├── scripts/
 │   ├── check-packaging.mjs         # pi.extensions vs files allowlist guard
-│   └── publish-npm-extensions.sh   # publish all eleven npm extensions
+│   └── publish-npm-extensions.sh   # publish all twelve npm extensions
 ├── install.sh                      # Interactive/automated installer
 └── package.json                    # npm convenience scripts
 ```
@@ -103,14 +103,18 @@ Use `tui.requestRender()` to trigger a re-render. `theme.fg(colorName, text)` ap
 
 ## Theme Schema
 
-Themes define a `colors` map and optional `vars`:
+Themes define a `name` and `colors` map plus optional `$schema`, `appearance`, `vars`, and `export`:
 
-| Field         | Description                                |
-|---------------|--------------------------------------------|
-| `name`        | Unique theme identifier                    |
-| `displayName` | Human-readable label                       |
-| `colors`      | Token → color-value map                    |
-| `vars`        | CSS-like variable definitions              |
+| Field         | Description                                          |
+|---------------|------------------------------------------------------|
+| `$schema`     | `https://pi.dev/schemas/theme.schema.json` (optional) |
+| `name`        | Unique theme identifier                              |
+| `appearance`  | `dark` or `light` (optional; detected when omitted)  |
+| `vars`        | Reusable color variables (optional)                  |
+| `colors`      | Token → color-value map                              |
+| `export`      | HTML export colors: `pageBg`, `cardBg`, `infoBg` (optional) |
+
+The schema rejects any other top-level key (such as `displayName`) and unknown `colors` tokens.
 
 ### Color Tokens
 
@@ -121,18 +125,26 @@ Core tokens used by extensions:
 | `accent`      | `"#5eeb8d"`      |
 | `borderMuted` | `"#6b7280"`      |
 | `error`       | `"#f06078"`      |
-| `fg`          | `"#e8ecf2"`      |
 | `mdHeading`   | `"#d48ee0"`      |
 | `mdLink`      | `"#6fd4e0"`      |
 | `success`     | `"#5eeb8d"`      |
+| `text`        | `"#e8ecf2"`      |
 | `warning`     | `"#e8a84c"`      |
 
 ### Vars
 
-| Token               | Example            |
-|----------------------|--------------------|
-| `cursorColor`        | `"#5eeb8d"`        |
-| `selectionBackground`| `"#1e3028"`        |
+Vars are names you define for reusable color values: a hex color, an OKLCH or OKHSL color, a 256-color index (`0`–`255`), or `""` for the terminal default. Entries in `colors` and `export` reference a var by its name. From `themes/neon-green.json`:
+
+```json
+"vars": {
+  "neonGreen": "#5eeb8d",
+  "darkGray": "#6b7280"
+},
+"colors": {
+  "accent": "neonGreen",
+  "borderMuted": "darkGray"
+}
+```
 
 ## Listing on [pi.dev/packages](https://pi.dev/packages)
 
@@ -187,7 +199,7 @@ load from the installed package — see issue #32):
 node scripts/check-packaging.mjs   # also run automatically by publish-npm-extensions.sh
 ```
 
-Publish all eleven npm extensions from repo root (approve the 2FA link in your browser):
+Publish all twelve npm extensions from repo root (approve the 2FA link in your browser):
 
 ```bash
 chmod +x scripts/publish-npm-extensions.sh
@@ -281,15 +293,22 @@ selected model alias.
 
 Key implementation points:
 
-- Static model aliases (`sonnet`, `opus`, `fable` by default) make Claude Code
-  models selectable through `/model` and `--provider claude-code-cli`.
+- Static model aliases (`sonnet`, `opus`, `fable`, `haiku` by default) make
+  Claude Code models selectable through `/model` and `--provider claude-code-cli`.
+  Each registers a `thinkingLevelMap` so Pi 1.x offers `xhigh` and `max`.
+- The prompt replays Pi 1.x transcript system messages (`toolsAdded`,
+  `toolsRemoved`, `sections`) for the system prompt and tools, and falls back to
+  `context.systemPrompt`/`context.tools` on Pi 0.x.
 - `buildClaudeArgs()` always includes `-p`, `--model <id>`,
-  `--no-session-persistence`, and `--tools ""` so Claude Code communication is
-  non-interactive and its own tools are disabled.
-- The extension emits Pi assistant text from stdout, and maps explicit
-  `<pi_tool_call>{...}</pi_tool_call>` markers back into native Pi tool calls.
-  Missing CLI, non-zero exit, abort, or timeout becomes a clear setup error
-  instead of an SDK/API fallback.
+  `--no-session-persistence`, `--tools ""`, `--strict-mcp-config`, and
+  `--disable-slash-commands` so Claude Code communication is non-interactive
+  and none of its own tools, MCP servers, or skills are loaded.
+- `parseClaudeOutput()` reads the `result` record from `--output-format json`
+  (or stream-json for image turns): text, `is_error`, stop reason, real token
+  usage, `total_cost_usd`, and the resolved model. Explicit
+  `<pi_tool_call>{...}</pi_tool_call>` markers become native Pi tool calls.
+  Missing CLI, an `is_error` result, non-zero exit, abort, or timeout becomes a
+  clear error instead of an SDK/API fallback.
 - `/claude-code-pi` reports status, model aliases, smoke-test commands, and
   environment variable configuration.
 
@@ -319,16 +338,29 @@ Key implementation points:
 ### opencode-pi
 
 `opencode-pi` registers an `opencode-cli` provider with a custom `streamSimple`
-implementation. It discovers local free OpenCode models via `opencode models
-opencode`, then delegates each turn to `opencode run --format json`.
+implementation. It discovers local free OpenCode models via `opencode api GET
+/api/model` (OpenCode v2), falling back to `opencode models opencode --verbose`
+(v1) and then plain `opencode models`, then delegates each turn to `opencode run
+--format json`.
 
 Key implementation points:
 
 - A temporary OpenCode project and locked-down `pi-model` agent are created for
-  every turn so OpenCode's own tools are denied.
-- Pi context and tool schemas are serialized into the prompt.
+  every turn so OpenCode's own tools are denied. The agent definition follows
+  the installed OpenCode dialect: v1 uses the `permission` map, v2 the ordered
+  `permissions` rule list, with one inert `read` rule kept so the request is
+  not tool-less (OpenCode's free-tier gateway rejects those).
+- The child process receives `PWD` set to the project directory, because the
+  OpenCode CLI resolves its working directory from `PWD` rather than from the
+  spawn working directory.
+- Pi context and tool schemas are serialized into the prompt. Pi 1.x carries
+  the system prompt and the tool declarations in the transcript's system
+  message, so both the legacy context shape and the transcript shape are read.
 - `<pi_tool_call>{...}</pi_tool_call>` markers returned by the model are parsed
-  into Pi `toolCall` content blocks so Pi, not OpenCode, executes tools.
+  into Pi `toolCall` content blocks so Pi, not OpenCode, executes tools. A
+  native OpenCode tool only ends the turn when it actually executed; the agent
+  denies OpenCode's tools, so a refused tool changes nothing and the model can
+  retry with a Pi marker.
 - `/opencode-pi` reports status, model list, test commands, and environment
   variable configuration.
 
@@ -339,7 +371,7 @@ Bundled defaults are registered synchronously at startup (registering
 asynchronously after session start makes Pi reject the provider as "stale"),
 and `/agy-pi` triggers re-discovery via `agy models`
 (`extensions/agy-pi/src/index.ts:469-508`). Effort variants
-(`-high`/`-medium`/`-low`) collapse into one base model so Pi thinking levels
+(`-xhigh`/`-high`/`-medium`/`-low`) collapse into one base model so Pi thinking levels
 select the effort. `AGY_PI_BIN` overrides the binary (`index.ts:69`);
 `AGY_PI_MODELS` pins specific model IDs (`index.ts:73`).
 
@@ -378,6 +410,6 @@ statusline-pi rather than imported. The 5-minute TTL is an Anthropic heuristic.
 ## Adding a New Theme
 
 1. Create `themes/<name>.json` following the schema.
-2. Define `name`, `colors`, and `vars`.
+2. Define `name` and `colors`, plus optional `$schema`, `appearance`, `vars`, and `export` — no other top-level keys.
 3. Test with `npm run install-themes && /reload` in Pi.
 4. Theme appears in Pi's `/settings` theme picker.

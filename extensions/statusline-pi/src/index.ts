@@ -16,6 +16,10 @@ import {
 	type CpuSampler,
 	type SystemUsageSnapshot,
 } from "./system.js";
+import { loadPreferences, savePreferences } from "./preferences.js";
+
+export { loadPreferences, preferencesPath, savePreferences } from "./preferences.js";
+export type { StatuslinePreferences, StatuslinePreferencesPatch } from "./preferences.js";
 
 interface GitInfo {
 	branch?: string;
@@ -54,6 +58,8 @@ interface ModelIdentity {
 	id?: string;
 }
 
+type ModeAwareContext = ExtensionContext & { mode?: string };
+
 export const GPT_CONTEXT_PRICE_BREAKPOINT_TOKENS = 272_000;
 
 export function isGptModel(model: ModelIdentity | undefined): boolean {
@@ -76,7 +82,7 @@ export function formatGptContextBreakpointNotice(): string {
 }
 
 export default function statuslinePiExtension(pi: ExtensionAPI) {
-	let enabled = true;
+	let enabled = loadPreferences()?.enabled ?? true;
 	let gitInfo: GitInfo = { changedFiles: 0 };
 	let refreshTimer: ReturnType<typeof setInterval> | undefined;
 	let lastGitRefresh = 0;
@@ -182,28 +188,71 @@ export default function statuslinePiExtension(pi: ExtensionAPI) {
 
 	pi.registerCommand("statusline-pi", {
 		description: "Toggle the compact project statusline footer",
-		handler: async (_args, ctx) => {
+		handler: async (args, ctx) => {
 			if (!ctx.hasUI) return;
-			enabled = !enabled;
-
-			if (enabled) {
-				mount(ctx);
-				ctx.ui.notify("statusline-pi enabled", "info");
-			} else {
-				unmount(ctx);
-				ctx.ui.notify("statusline-pi disabled", "info");
+			const command = typeof args === "string" ? args.trim().toLowerCase() : "";
+			if (!command && isTuiContext(ctx)) {
+				await openConfigPanel(ctx);
+				return;
 			}
+
+			if (command === "" || command === "toggle") {
+				await setEnabled(!enabled, ctx);
+				return;
+			}
+			if (command === "on" || command === "enable") {
+				await setEnabled(true, ctx);
+				return;
+			}
+			if (command === "off" || command === "disable") {
+				await setEnabled(false, ctx);
+				return;
+			}
+
+			if (ctx.hasUI) ctx.ui.notify("Usage: /statusline-pi [toggle|on|off]", "error");
 		},
 	});
 
 	pi.registerCommand("statusline-refresh", {
 		description: "Refresh statusline-pi git and PR data",
 		handler: async (_args, ctx) => {
-			refreshGit(ctx.cwd, { forceGit: true, forcePr: true });
-			requestRender();
-			ctx.ui.notify("statusline-pi refreshed", "info");
+			refreshStatusline(ctx);
 		},
 	});
+
+	async function openConfigPanel(ctx: ExtensionContext): Promise<void> {
+		const nextEnabled = !enabled;
+		const toggleLabel = nextEnabled
+			? "Enable statusline-pi (currently disabled)"
+			: "Disable statusline-pi (currently enabled)";
+		const choice = await ctx.ui.select("statusline-pi", [toggleLabel, "Refresh", "Close"]);
+		if (choice === undefined || choice === "Close") return;
+		if (choice === "Refresh") {
+			refreshStatusline(ctx);
+			return;
+		}
+		if (choice === toggleLabel) await setEnabled(nextEnabled, ctx);
+	}
+
+	async function setEnabled(next: boolean, ctx: ExtensionContext): Promise<void> {
+		enabled = next;
+		if (!savePreferences(enabled) && ctx.hasUI) {
+			ctx.ui.notify("Could not save statusline-pi preference; this change applies to the current session only.", "warning");
+		}
+
+		if (enabled) {
+			mount(ctx);
+		} else {
+			unmount(ctx);
+		}
+		if (ctx.hasUI) ctx.ui.notify(`statusline-pi ${enabled ? "enabled" : "disabled"}`, "info");
+	}
+
+	function refreshStatusline(ctx: ExtensionContext): void {
+		refreshGit(ctx.cwd, { forceGit: true, forcePr: true });
+		requestRender();
+		if (ctx.hasUI) ctx.ui.notify("statusline-pi refreshed", "info");
+	}
 
 	function mount(ctx: ExtensionContext): void {
 		if (!enabled || !ctx.hasUI) return;
@@ -280,7 +329,7 @@ export default function statuslinePiExtension(pi: ExtensionAPI) {
 		refreshTimer = undefined;
 		renderRequested = undefined;
 		notifiedGptContextBreakpoint = false;
-		ctx.ui.setFooter(undefined);
+		if (ctx.hasUI) ctx.ui.setFooter(undefined);
 	}
 
 	function maybeNotifyGptContextBreakpoint(ctx: ExtensionContext): void {
@@ -324,7 +373,8 @@ export default function statuslinePiExtension(pi: ExtensionAPI) {
 
 		const previousBranch = gitInfo.branch;
 		const branch = runGit(cwd, ["branch", "--show-current"]) || runGit(cwd, ["rev-parse", "--abbrev-ref", "HEAD"]);
-		const porcelain = runGit(cwd, ["status", "--porcelain"]);
+		// Background poll: don't take .git/index.lock, or it races the user's own git add/commit.
+		const porcelain = runGit(cwd, ["--no-optional-locks", "status", "--porcelain"]);
 		const changedFiles = porcelain ? porcelain.split("\n").filter((line) => line.trim()).length : 0;
 
 		gitInfo = {
@@ -365,6 +415,10 @@ export default function statuslinePiExtension(pi: ExtensionAPI) {
 			gitInfo.prNumber = undefined;
 		}
 	}
+}
+
+function isTuiContext(ctx: ExtensionContext): boolean {
+	return (ctx as ModeAwareContext).mode === "tui" && ctx.hasUI;
 }
 
 function runGit(cwd: string, args: string[]): string {
@@ -482,14 +536,17 @@ export function formatGitSection(
 	return `${branchText} ${changesText}${prText}`;
 }
 
-function formatContextSection(
+export function formatContextSection(
 	theme: ExtensionContext["ui"]["theme"],
 	usage: ReturnType<typeof getUsage>,
 	zone: string,
 ): string {
 	const color = getZoneColor(zone);
 	const icon = getZoneIcon(zone);
-	return theme.fg(color, `${icon} ${usage.remainingTokens.toLocaleString()} (${usage.remainingPercent.toFixed(1)}%) ${zone}`);
+	const showUsed = process.env.STATUSLINE_PI_CONTEXT === "used";
+	const tokens = showUsed ? usage.usedTokens : usage.remainingTokens;
+	const percent = showUsed ? usage.usedRatio * 100 : usage.remainingPercent;
+	return theme.fg(color, `${icon} ${tokens.toLocaleString()} (${percent.toFixed(1)}%) ${zone}`);
 }
 
 function formatSpeedSection(theme: ExtensionContext["ui"]["theme"], speed: ResponseSpeedInfo | undefined): string {
