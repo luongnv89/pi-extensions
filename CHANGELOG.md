@@ -54,6 +54,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **claude-code-pi 1.2.0**: The package installs next to Pi 1.x: the Pi peer dependencies are now `*`, as Pi's package docs ask, instead of `^0.75.4`, which made `npm install` fail with ERESOLVE.
 - **claude-code-pi 1.2.0**: The missing-CLI warning has a single `claude-code-pi:` prefix and fits the setup: with `CLAUDE_CODE_PI_BIN` set it says to fix or unset it, otherwise it gives the install and PATH advice. The commands printed by `status` and `test` shell-quote a `CLAUDE_CODE_PI_BIN` path that contains spaces.
 
+### Removed
+
+- **cache-warm**: Removed the `cache-warm` extension from the repository.
+
 ## [0.3.0] — 2026-09-28
 
 ### Changed
