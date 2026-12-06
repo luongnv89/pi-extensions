@@ -51,7 +51,8 @@ on Linux, the macOS cache directory equivalent, overridable with
 `AGY_PI_CACHE`) is written after successful discovery and is used on the next
 extension load; a background refresh after registration updates it silently
 for the following session. Without a valid cache the bundled list is
-registered. Probe failures are silent.
+registered. Probe failures are silent. While `AGY_PI_MODELS` is set the cache
+is neither read nor written.
 
 Every turn is bounded by a per-turn timeout: Pi's provided timeout is honored
 when positive, otherwise an internal 180s bound applies so a turn never hangs

@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { test } from "node:test";
@@ -9,9 +9,11 @@ const extRoot = join(dirname(fileURLToPath(import.meta.url)), "..");
 const {
 	BUNDLED_MODELS,
 	cacheFilePath,
+	discoverModels,
 	cacheReadError,
 	pendingCatalog,
 	readModelCache,
+	refreshCatalogCache,
 	toBaseModels,
 	writeModelCache,
 	default: agyPiExtension,
@@ -251,7 +253,7 @@ test("a failed probe writes nothing to the cache", async () => {
 		return Promise.resolve()
 			.then(loadExtension)
 			.then(async () => {
-				await poll(() => false, 150); // give the fire-and-forget probe time to fail
+				await refreshCatalogCache(); // settle the background probe (joins it, or reruns it harmlessly)
 				assert.equal(existsSync(cacheFilePath()), false);
 			})
 			.finally(() => restoreEnv("AGY_PI_BIN", previousBin));
@@ -302,6 +304,10 @@ test("readModelCache distinguishes absence from unreadable paths without throwin
 		assert.equal(cacheReadError(), undefined);
 		readModelCache(join(dir, "absent.json"));
 		assert.equal(cacheReadError(), undefined, "absent file is not an error");
+		const corrupt = join(dir, "corrupt.json");
+		writeFileSync(corrupt, "{broken");
+		assert.equal(readModelCache(corrupt), undefined);
+		assert.equal(cacheReadError(), undefined, "corrupt JSON reads as absent, silently");
 		const asDirectory = join(dir, "as-dir");
 		mkdirSync(asDirectory);
 		readModelCache(asDirectory);
@@ -318,14 +324,14 @@ function lastCacheReadErrorReset(dir) {
 
 test("a fresh cache skips the background probe (cooldown)", async () => {
 	await withFakeAgyAndCache(
-		`process.stdout.write("cooldown-model\tCooldown Model\n");`,
+		`process.stdout.write("cooldown-model\\tCooldown Model\\n");`,
 		async () => {
 			const path = cacheFilePath();
 			// Write a fresh cache BEFORE the extension loads, so the background
 			// probe sees it within the cooldown window and must not run.
 			writeFileSync(path, catalogPayload([validCatalogEntry("pre-cooldown-model")]));
 			const { models } = loadExtension();
-			await poll(() => false, 150);
+			await refreshCatalogCache(); // settle the background probe (joins it, or reruns it harmlessly)
 			const raw = JSON.parse(readFileSync(path, "utf8"));
 			assert.deepEqual(
 				raw.catalog.map((entry) => entry.id),
@@ -333,6 +339,153 @@ test("a fresh cache skips the background probe (cooldown)", async () => {
 				"a fresh cache must not be overwritten by a redundant probe",
 			);
 			assert.equal(models.length > 0, true);
+		},
+	);
+});
+
+test("the cooldown probe guard is live (a stale cache is refreshed)", async () => {
+	// Guards the cooldown test above: with a working fake agy, the probe must
+	// actually run once the cache is outside the cooldown window.
+	await withFakeAgyAndCache(
+		`process.stdout.write("cooldown-model\\tCooldown Model\\n");`,
+		async () => {
+			const path = cacheFilePath();
+			writeFileSync(path, catalogPayload([validCatalogEntry("pre-cooldown-model")]));
+			const stale = new Date(Date.now() - 10 * 60_000);
+			utimesSync(path, stale, stale);
+			loadExtension();
+			await poll(() => readModelCache(path)?.[0]?.id === "cooldown-model");
+			assert.deepEqual(readModelCache(path).map((m) => m.id), ["cooldown-model"]);
+		},
+	);
+});
+
+test("a fresh but corrupt cache does not hold off the background probe", async () => {
+	await withFakeAgyAndCache(
+		`process.stdout.write("repaired-model\\tRepaired Model\\n");`,
+		async () => {
+			const path = cacheFilePath();
+			writeFileSync(path, "{broken");
+			loadExtension();
+			await poll(() => readModelCache(path) !== undefined);
+			assert.deepEqual(readModelCache(path)?.map((m) => m.id), ["repaired-model"]);
+		},
+	);
+});
+
+test("a background probe leaves the session's registered models and discovery status untouched", async () => {
+	await withTempCache(async () => {
+		// withTempCache points AGY_PI_BIN at a missing binary, so the probe fails.
+		const { models, command } = loadExtension();
+		const statusNow = async () => {
+			const lines = [];
+			await command.handler("status", { ui: { notify(msg) { lines.push(msg); } } });
+			return lines;
+		};
+		const before = await statusNow();
+		await refreshCatalogCache(); // settle the background probe (joins it, or reruns it harmlessly)
+		assert.deepEqual(await statusNow(), before, "a failed background probe must not change status");
+		assert.ok(models.length > 0);
+	});
+});
+
+test("the pending catalog excludes ids the cache refuses to persist", async () => {
+	await withFakeAgyAndCache(
+		`process.stdout.write("Welcome to agy v2.1!\\nkept-model\\tKept Model\\n");`,
+		async () => {
+			loadExtension();
+			await poll(() => existsSync(cacheFilePath()));
+			assert.deepEqual(readModelCache(cacheFilePath()).map((m) => m.id), ["kept-model"]);
+			assert.deepEqual(pendingCatalog()?.map((m) => m.id), ["kept-model"]);
+		},
+	);
+});
+
+test("/agy-pi update does not persist an AGY_PI_MODELS override to the cache", async () => {
+	await withFakeAgyAndCache(
+		`process.stdout.write("cli-model\\tCLI Model\\n");`,
+		async () => {
+			process.env.AGY_PI_MODELS = "env-model-high";
+			const { command } = loadExtension();
+			await command.handler("update", { ui: { notify() {} } });
+			assert.equal(existsSync(cacheFilePath()), false, "an env override must never become the cached catalog");
+		},
+	);
+});
+
+test("a background probe writes to the cache path it started with", async () => {
+	await withFakeAgyAndCache(
+		`setTimeout(() => process.stdout.write("late-model\\tLate Model\\n"), 200);`,
+		async () => {
+			const startPath = cacheFilePath();
+			loadExtension();
+			const movedDir = mkdtempSync(join(tmpdir(), "agy-pi-cache-moved-"));
+			process.env.AGY_PI_CACHE = join(movedDir, "models.json");
+			try {
+				await poll(() => existsSync(startPath));
+				assert.deepEqual(readModelCache(startPath)?.map((m) => m.id), ["late-model"]);
+				assert.equal(existsSync(join(movedDir, "models.json")), false, "a late probe must not follow an env change");
+			} finally {
+				process.env.AGY_PI_CACHE = startPath;
+				rmSync(movedDir, { recursive: true, force: true });
+			}
+		},
+	);
+});
+
+async function panelText(command) {
+	const choices = ["Models (registered)", "Back", "Close"];
+	const menus = [];
+	await command.handler("", {
+		mode: "tui",
+		hasUI: true,
+		ui: { async select(title, options) { menus.push(options); return title !== "agy-pi (read-only)" && options.includes("Next") ? "Next" : choices.shift(); } },
+	});
+	return menus.map((options) => options[0]?.startsWith("• ") ? options[0].slice(2) : "").join("");
+}
+
+test("a background probe finishing after /agy-pi update keeps the /reload hint", async () => {
+	// The fake agy reads its delay from the env captured at spawn time: the
+	// load-time probe is slow, the later /agy-pi update probe is fast, so the
+	// background probe lands after update already replaced the in-memory catalog.
+	await withFakeAgyAndCache(
+		`setTimeout(() => process.stdout.write("overlap-model\\tOverlap Model\\n"), Number(process.env.AGY_FAKE_DELAY_MS));`,
+		async () => {
+			try {
+				process.env.AGY_FAKE_DELAY_MS = "400";
+				const { command } = loadExtension();
+				process.env.AGY_FAKE_DELAY_MS = "10";
+				await command.handler("update", { ui: { notify() {} } });
+				assert.match(await panelText(command), /requires \/reload/, "update raised the hint");
+				await refreshCatalogCache(); // joins the slow load-time probe (started under 1s ago)
+				assert.match(await panelText(command), /requires \/reload/, "the provider still has the load-time catalog");
+			} finally {
+				delete process.env.AGY_FAKE_DELAY_MS;
+			}
+		},
+	);
+});
+
+test("/agy-pi update keeps banner-like ids out of the pending catalog", async () => {
+	await withFakeAgyAndCache(
+		`process.stdout.write("Welcome to agy v2.1!\\nupdate-model\\tUpdate Model\\n");`,
+		async () => {
+			const { command } = loadExtension();
+			await refreshCatalogCache();
+			await command.handler("update", { ui: { notify() {} } });
+			assert.deepEqual(pendingCatalog()?.map((m) => m.id), ["update-model"]);
+		},
+	);
+});
+
+test("discoverModels keeps an AGY_PI_MODELS override when a forced probe fails", async () => {
+	await withFakeAgyAndCache(
+		`process.stdout.write("not signed in\\n"); process.exit(2);`,
+		async () => {
+			process.env.AGY_PI_MODELS = "env-model-high";
+			const { models, error } = await discoverModels({ forceDiscovery: true });
+			assert.equal(error, undefined, "an override never reports a discovery error to callers");
+			assert.deepEqual(models.map((m) => m.id), ["env-model"]);
 		},
 	);
 });

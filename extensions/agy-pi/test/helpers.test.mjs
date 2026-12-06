@@ -16,6 +16,7 @@ const {
 	DEFAULT_TURN_TIMEOUT_MS,
 	discoverModels,
 	parseAgyModelsOutput,
+	refreshCatalogCache,
 	resolveTurnTimeoutMs,
 	setupGuidance,
 	showAgyPanelList,
@@ -757,6 +758,8 @@ test("panel distinguishes registered models from a new catalog pending reload", 
 				on() {},
 			});
 			assert.ok(registeredCount > 1);
+			// Settle the load-time background probe before this fixture is torn down.
+			await refreshCatalogCache();
 			await command.handler("update", { ui: { notify() {} } });
 			const choices = ["Models (registered)", "Back", "Configuration (source presence)", "Close"];
 			const menus = [];

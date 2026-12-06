@@ -80,6 +80,8 @@ let lastDiscoveryTime: number | undefined;
 let lastDiscoveryError: string | undefined;
 let lastCliStatus: CliStatus | undefined;
 let providerRegisteredCount = 0;
+/** The catalog actually handed to registerProvider; only a reload changes it. */
+let providerRegisteredModels: AgyModelInfo[] = [];
 let providerRegisteredSource: "environment override" | "cached catalog" | "bundled catalog" = "bundled catalog";
 let catalogPendingReload = false;
 
@@ -198,14 +200,21 @@ export function cacheReadError(): string | undefined {
 }
 
 export function readModelCache(path = cacheFilePath()): AgyModelInfo[] | undefined {
-  let parsed: unknown;
+  let text: string;
   try {
-    parsed = JSON.parse(readFileSync(path, "utf8"));
+    text = readFileSync(path, "utf8");
   } catch (error: any) {
     lastCacheReadError = error?.code === "ENOENT" ? undefined : `cache unreadable: ${error?.code ?? "unknown"}`;
     return undefined;
   }
   lastCacheReadError = undefined;
+  // Corrupt JSON reads as absent, silently; the next successful write replaces it.
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(text);
+  } catch {
+    return undefined;
+  }
   return catalogFromRaw(parsed);
 }
 
@@ -439,36 +448,27 @@ export async function discoverModels(opts?: {
   }
 
   // Discovery: run `agy models`
+  const probe = await probeAgyModels();
+  lastDiscoveryTime = now;
+  lastDiscoveryError = probe.error;
+  if (probe.error === undefined || configured?.length) {
+    registeredModels = toBaseModels(configured?.length ? configured : probe.refs);
+    return { models: registeredModels, time: now, error: undefined };
+  }
+  return { models: [], time: now, error: probe.error };
+}
+
+/**
+ * Run `agy models` and parse it without touching any module state, so the
+ * background refresh can probe without disturbing the running session.
+ */
+async function probeAgyModels(): Promise<{ refs: AgyModelRef[]; error: string | undefined }> {
   try {
     const { stdout, code } = await runCapture(["models"]);
-    if (code !== 0) {
-      lastDiscoveryError = stdout.trim() || "agy models exited with code " + code;
-      if (configured?.length) {
-        registeredModels = toBaseModels(configured);
-        lastDiscoveryTime = now;
-        return { models: registeredModels, time: now, error: undefined };
-      }
-      lastDiscoveryTime = now;
-      return { models: [], time: now, error: lastDiscoveryError };
-    }
-
-    const parsed = parseAgyModelsOutput(stdout);
-
-    registeredModels = toBaseModels(configured?.length ? configured : parsed);
-
-    lastDiscoveryTime = now;
-    lastDiscoveryError = undefined;
-    return { models: registeredModels, time: now, error: undefined };
+    if (code !== 0) return { refs: [], error: stdout.trim() || "agy models exited with code " + code };
+    return { refs: parseAgyModelsOutput(stdout), error: undefined };
   } catch (error) {
-    const msg = error instanceof Error ? error.message : String(error);
-    lastDiscoveryError = msg;
-    if (configured?.length) {
-      registeredModels = toBaseModels(configured);
-      lastDiscoveryTime = now;
-      return { models: registeredModels, time: now, error: undefined };
-    }
-    lastDiscoveryTime = now;
-    return { models: [], time: now, error: msg };
+    return { refs: [], error: error instanceof Error ? error.message : String(error) };
   }
 }
 
@@ -921,31 +921,33 @@ export function refreshCatalogCache(): Promise<void> {
 
 async function runCatalogRefresh(): Promise<void> {
   if (configuredModels()) return;
+  // Resolve the cache path once, so a probe that outlives an environment
+  // change still writes where it started.
+  const path = cacheFilePath();
   // Skip a redundant probe when an existing cache is still fresh (rapid reloads, sibling processes).
-  if (cacheCacheFresh()) return;
-  // discoverModels() reassigns the module registeredModels as a side effect
-  // (pre-existing); background refresh must stay status-only, so snapshot the
-  // registered set and restore it once the probe finishes. The comparison is
-  // made against the snapshot, not the probe-mutated state.
-  const previouslyRegistered = registeredModels;
-  const { models, time, error } = await discoverModels({ forceDiscovery: true });
-  registeredModels = previouslyRegistered;
-  if (error || !models.length) return;
-  if (writeModelCache(models)) {
-    pendingCatalogModels = models;
-    lastDiscoveryTime = time;
-    lastDiscoveryError = undefined;
-    catalogPendingReload = !sameCatalogIds(models, previouslyRegistered);
-  }
+  if (cacheCacheFresh(path)) return;
+  // Probe only: registeredModels and the discovery status belong to the
+  // running session and stay untouched. Filter before anything is kept so the
+  // pending catalog always matches what writeModelCache persists.
+  const { refs, error } = await probeAgyModels();
+  if (error) return;
+  const models = toBaseModels(refs).filter((m) => isPlausibleModelId(m.id));
+  if (!models.length || !writeModelCache(models, path)) return;
+  pendingCatalogModels = models;
+  catalogPendingReload = !sameCatalogIds(models, providerRegisteredModels);
 }
 
-/** True when an existing cache was written within the cooldown window. */
-function cacheCacheFresh(): boolean {
+/**
+ * True when a valid cache was written within the cooldown window. A corrupt
+ * or unrecognized cache never counts as fresh, so the probe can replace it.
+ */
+function cacheCacheFresh(path: string): boolean {
   try {
-    return Date.now() - statSync(cacheFilePath()).mtimeMs < CACHE_PROBE_COOLDOWN_MS;
+    if (Date.now() - statSync(path).mtimeMs >= CACHE_PROBE_COOLDOWN_MS) return false;
   } catch {
     return false;
   }
+  return readModelCache(path) !== undefined;
 }
 
 /** Set when the discovered catalog differs from the registered one; next load applies it. */
@@ -965,6 +967,7 @@ export default function agyPiExtension(pi: ExtensionAPI) {
   const cached = configured ? undefined : readModelCache();
   registeredModels = cached ?? toBaseModels(configured ?? BUNDLED_MODELS.map((m) => m.id));
   providerRegisteredCount = registeredModels.length;
+  providerRegisteredModels = registeredModels;
   providerRegisteredSource = configured
     ? "environment override"
     : cached
@@ -1045,8 +1048,10 @@ export default function agyPiExtension(pi: ExtensionAPI) {
         registeredModels = models;
         lastDiscoveryTime = time;
         catalogPendingReload = !error && models.length > 0;
-        pendingCatalogModels = models.length ? models : undefined;
-        writeModelCache(models);
+        const persistable = models.filter((m) => isPlausibleModelId(m.id));
+        pendingCatalogModels = persistable.length ? persistable : undefined;
+        // An AGY_PI_MODELS override is not the CLI catalog; never persist it.
+        if (!configuredModels()) writeModelCache(models);
         for (const line of statusLines()) ctx.ui.notify(line, "info");
         ctx.ui.notify(
           "Run /reload to apply the refreshed model list to the provider.",
