@@ -109,6 +109,7 @@ export default function statuslinePiExtension(pi: ExtensionAPI) {
 	let notifiedGptContextBreakpoint = false;
 	let mounted = false;
 	let mountGeneration = 0;
+	let prEpoch = 0;
 	let cachedUsage: ReturnType<typeof getUsage> | undefined;
 	let footerVersion = 0;
 	let gitRefreshInFlight: Promise<void> | undefined;
@@ -124,6 +125,7 @@ export default function statuslinePiExtension(pi: ExtensionAPI) {
 
 	pi.on("session_shutdown", async () => {
 		mountGeneration += 1;
+		prEpoch += 1;
 		mounted = false;
 		stopTimers();
 		clearQueuedRefresh();
@@ -311,6 +313,13 @@ export default function statuslinePiExtension(pi: ExtensionAPI) {
 
 		ctx.ui.setFooter((tui, theme, footerData) => {
 			const unsubscribeBranch = footerData.onBranchChange(() => {
+				prEpoch += 1;
+				const liveBranch = footerData.getGitBranch?.() || undefined;
+				if (liveBranch !== undefined && liveBranch !== gitInfo.branch) {
+					gitInfo = { ...gitInfo, branch: liveBranch, prNumber: undefined };
+					lastPrBranch = undefined;
+					lastPrRefresh = 0;
+				}
 				bumpFooterVersion();
 				void refreshGit(ctx.cwd, { forceGit: true, forcePr: true });
 				tui.requestRender();
@@ -318,7 +327,26 @@ export default function statuslinePiExtension(pi: ExtensionAPI) {
 
 			renderRequested = () => tui.requestRender();
 
-			let cachedRender: { key: string; lines: string[] } | undefined;
+			let cachedRender:
+				| {
+						width: number;
+						footerVersion: number;
+						cwd: string;
+						provider: string | undefined;
+						modelId: string | undefined;
+						reasoning: boolean | undefined;
+						contextWindow: number | undefined;
+						costInput: number | undefined;
+						costOutput: number | undefined;
+						costCacheRead: number | undefined;
+						costCacheWrite: number | undefined;
+						thinking: string | undefined;
+						branch: string;
+						extStatusKey: string;
+						contextDisplayMode: string;
+						lines: string[];
+				  }
+				| undefined;
 
 			return {
 				dispose() {
@@ -329,34 +357,35 @@ export default function statuslinePiExtension(pi: ExtensionAPI) {
 				},
 				render(width: number): string[] {
 					const usage = cachedUsage ?? syncContextUsage(ctx);
-					const dir = path.basename(ctx.cwd) || ctx.cwd;
 					const branch = gitInfo.branch ?? footerData.getGitBranch?.() ?? "no-git";
 					const changed = gitInfo.changedFiles;
-					const separator = theme.fg("borderMuted", " │ ");
 					const extensionStatuses = footerData.getExtensionStatuses?.();
-					const extStatusKey = extensionStatuses ? Array.from(extensionStatuses.values()).join("\n") : "";
-					const modelKey = [
-						ctx.cwd,
-						ctx.model?.provider,
-						ctx.model?.id,
-						ctx.model?.reasoning,
-						ctx.model?.contextWindow,
-						ctx.model?.cost?.input,
-						ctx.model?.cost?.output,
-						ctx.model?.cost?.cacheRead,
-						ctx.model?.cost?.cacheWrite,
-						pi.getThinkingLevel?.(),
-					].join("|");
-					const cacheKey = [
-						width,
-						footerVersion,
-						modelKey,
-						branch,
-						extStatusKey,
-						process.env.STATUSLINE_PI_CONTEXT ?? "",
-					].join("¦");
-					if (cachedRender?.key === cacheKey) return cachedRender.lines;
+					const extStatusKey = extensionStatuses?.size ? Array.from(extensionStatuses.values()).join("\n") : "";
+					const thinking = pi.getThinkingLevel?.();
+					const contextDisplayMode = process.env.STATUSLINE_PI_CONTEXT ?? "";
+					if (
+						cachedRender !== undefined &&
+						cachedRender.width === width &&
+						cachedRender.footerVersion === footerVersion &&
+						cachedRender.cwd === ctx.cwd &&
+						cachedRender.provider === ctx.model?.provider &&
+						cachedRender.modelId === ctx.model?.id &&
+						cachedRender.reasoning === ctx.model?.reasoning &&
+						cachedRender.contextWindow === ctx.model?.contextWindow &&
+						cachedRender.costInput === ctx.model?.cost?.input &&
+						cachedRender.costOutput === ctx.model?.cost?.output &&
+						cachedRender.costCacheRead === ctx.model?.cost?.cacheRead &&
+						cachedRender.costCacheWrite === ctx.model?.cost?.cacheWrite &&
+						cachedRender.thinking === thinking &&
+						cachedRender.branch === branch &&
+						cachedRender.extStatusKey === extStatusKey &&
+						cachedRender.contextDisplayMode === contextDisplayMode
+					) {
+						return cachedRender.lines;
+					}
 
+					const dir = path.basename(ctx.cwd) || ctx.cwd;
+					const separator = theme.fg("borderMuted", " │ ");
 					const zone = getZone(usage.usedRatio, usage.contextWindow);
 					const cost = formatCostSection(theme, sessionCost, ctx);
 					const model = formatModelName(ctx, pi);
@@ -382,7 +411,24 @@ export default function statuslinePiExtension(pi: ExtensionAPI) {
 					);
 
 					const lines = [...statuslines, ...extensionStatusLines];
-					cachedRender = { key: cacheKey, lines };
+					cachedRender = {
+						width,
+						footerVersion,
+						cwd: ctx.cwd,
+						provider: ctx.model?.provider,
+						modelId: ctx.model?.id,
+						reasoning: ctx.model?.reasoning,
+						contextWindow: ctx.model?.contextWindow,
+						costInput: ctx.model?.cost?.input,
+						costOutput: ctx.model?.cost?.output,
+						costCacheRead: ctx.model?.cost?.cacheRead,
+						costCacheWrite: ctx.model?.cost?.cacheWrite,
+						thinking,
+						branch,
+						extStatusKey,
+						contextDisplayMode,
+						lines,
+					};
 					return lines;
 				},
 			};
@@ -392,8 +438,8 @@ export default function statuslinePiExtension(pi: ExtensionAPI) {
 		refreshTimer = setInterval(() => {
 			const nextSystemUsage = refreshSystemUsage(cpuSampler);
 			const systemChanged =
-				Math.round(nextSystemUsage.cpuPercent ?? 0) !== Math.round(systemUsage.cpuPercent ?? 0) ||
-				Math.round(nextSystemUsage.memPercent ?? 0) !== Math.round(systemUsage.memPercent ?? 0);
+				roundOptional(nextSystemUsage.cpuPercent) !== roundOptional(systemUsage.cpuPercent) ||
+				roundOptional(nextSystemUsage.memPercent) !== roundOptional(systemUsage.memPercent);
 			systemUsage = nextSystemUsage;
 			if (systemChanged) {
 				bumpFooterVersion();
@@ -406,6 +452,7 @@ export default function statuslinePiExtension(pi: ExtensionAPI) {
 
 	function unmount(ctx: ExtensionContext): void {
 		mountGeneration += 1;
+		prEpoch += 1;
 		mounted = false;
 		stopTimers();
 		clearQueuedRefresh();
@@ -567,6 +614,7 @@ export default function statuslinePiExtension(pi: ExtensionAPI) {
 		};
 
 		if (previousBranch !== gitInfo.branch) {
+			prEpoch += 1;
 			lastPrBranch = undefined;
 			lastPrRefresh = 0;
 			gitInfo.prNumber = undefined;
@@ -591,6 +639,7 @@ export default function statuslinePiExtension(pi: ExtensionAPI) {
 		lastPrRefresh = now;
 
 		const branch = gitInfo.branch;
+		const epoch = prEpoch;
 		let prNumber: number | undefined;
 		try {
 			const { stdout } = await execFileAsync("gh", ["pr", "view", "--json", "number", "--jq", ".number"], {
@@ -604,7 +653,7 @@ export default function statuslinePiExtension(pi: ExtensionAPI) {
 			prNumber = undefined;
 		}
 
-		if (generation !== mountGeneration || gitInfo.branch !== branch) return;
+		if (generation !== mountGeneration || epoch !== prEpoch || gitInfo.branch !== branch) return;
 
 		if (gitInfo.prNumber !== prNumber) {
 			gitInfo.prNumber = prNumber;
@@ -625,6 +674,10 @@ async function runGit(cwd: string, args: string[]): Promise<string> {
 	} catch {
 		return "";
 	}
+}
+
+function roundOptional(value: number | undefined): number | undefined {
+	return value === undefined ? undefined : Math.round(value);
 }
 
 function isTuiContext(ctx: ExtensionContext): boolean {

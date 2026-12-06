@@ -129,7 +129,13 @@ function createRuntime({ hasUI = true } = {}) {
 			const theme = { fg: (_color, text) => text };
 			let branchChangeCallback;
 			const footerData = {
-				getGitBranch: () => "fallback-branch",
+				getGitBranch: () => {
+					try {
+						return readFileSync(process.env.FAKE_BRANCH_FILE, "utf8").trim();
+					} catch {
+						return "fallback-branch";
+					}
+				},
 				onBranchChange(callback) {
 					branchChangeCallback = callback;
 					return () => {};
@@ -330,33 +336,46 @@ describe("statusline-pi git/gh refresh behavior", { concurrency: false }, () => 
 
 	it("ignores a stale PR lookup after the branch switches while gh is in flight", async () => {
 		writeBranch("feature/x");
-		writePr("42");
+		writePr("");
+		resetLog();
 		const runtime = createRuntime();
 		await runtime.start();
 		const footer = runtime.mountFooter();
-		await waitFor(
-			() => footer.component.render(120).join("\n").includes("PR #42"),
-			6_000,
-			"initial refresh to complete",
-		);
+		// Wait for the initial no-PR refresh to finish before re-arming the PR file.
+		await waitFor(() => countLog(/^gh pr view/) >= 1, 6_000, "initial gh pr view poll");
+		await sleep(SLOW_MS * 2);
+		resetLog();
 
-		// Start a forced refresh for feature/x without awaiting it; gh is slow.
+		// Arm a PR for feature/x, then start a forced refresh whose slow gh lookup stays in flight.
+		writePr("42");
 		const pending = runtime.refresh();
-		await sleep(SLOW_MS);
-		// The branch switches while the gh pr view for feature/x is still in flight.
+		await waitFor(() => countLog(/^gh pr view/) >= 1, 6_000, "gh pr view for feature/x to start");
+
+		// The branch switches to feature/y (no PR) while that gh call is still running.
 		writeBranch("feature/y");
 		writePr("");
 		footer.fireBranchChange();
-		await pending;
-		await waitFor(
-			() => footer.component.render(120).join("\n").includes("feature/y"),
-			6_000,
-			"footer to show the new branch",
+
+		assert.ok(
+			!footer.component.render(120).join("\n").includes("PR #42"),
+			"PR #42 must not appear immediately after the branch switch",
 		);
-		await sleep(SLOW_MS * 3);
+
+		// Let the in-flight gh for feature/x finish, then keep sampling while the queued refresh runs.
+		for (let sample = 0; sample < 40; sample += 1) {
+			await sleep(100);
+			assert.ok(
+				!footer.component.render(120).join("\n").includes("PR #42"),
+				`stale PR #42 from feature/x flashed on feature/y at sample ${sample}`,
+			);
+		}
+		await pending;
+		assert.ok(
+			!footer.component.render(120).join("\n").includes("PR #42"),
+			"stale PR #42 from feature/x must never appear on feature/y",
+		);
 		const line = footer.component.render(120).join("\n");
 		assert.ok(line.includes("feature/y"), `footer should show feature/y, got: ${line}`);
-		assert.ok(!line.includes("PR #42"), `stale PR #42 from feature/x must not appear on feature/y, got: ${line}`);
 		await runtime.shutdown();
 	});
 
@@ -437,7 +456,6 @@ describe("statusline-pi git/gh refresh behavior", { concurrency: false }, () => 
 				6_000,
 				"initial refresh to complete",
 			);
-			const baseline = runtime.usageCalls.count;
 			await runtime.fire("message_start", { message: { role: "assistant", content: [] } });
 			const afterStart = runtime.usageCalls.count;
 			for (let index = 0; index < 50; index += 1) {
