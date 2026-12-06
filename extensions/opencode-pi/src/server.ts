@@ -102,33 +102,31 @@ export function launch(
   return new Promise((resolve, reject) => {
     let output = "";
     let settled = false;
-    const fail = (message: string) => {
+    const fail = (message: string, includeOutput = true) => {
       if (settled) return;
       settled = true;
       clearTimeout(timer);
       child.kill("SIGTERM");
-      const tail = redactSecret(output.trim(), password);
-      reject(new Error(`${message}${tail ? `: ${tail}` : ""}`));
+      const tail = includeOutput ? redactSecret(output.trim(), password) : "";
+      reject(new Error(redactSecret(`${message}${tail ? `: ${tail}` : ""}`, password)));
     };
     const timer = setTimeout(
       () => fail(`opencode serve did not start within ${START_TIMEOUT_MS}ms`),
       START_TIMEOUT_MS,
     );
-    let ready = false;
     const onOutput = (chunk: Buffer) => {
-      // Once ready, the listener only keeps the pipes drained.
-      if (ready) return;
-      output = (output + chunk.toString()).slice(-OUTPUT_LIMIT);
-      const raw = output.match(/listening on (https?:\/\/\S+)/)?.[1];
+      // Once settled, the listener only keeps the pipes drained.
+      if (settled) return;
+      output = redactSecret(output + chunk.toString(), password).slice(-OUTPUT_LIMIT);
+      const raw = output.match(/listening on (https?:\/\/\S+)\s/)?.[1];
       if (!raw) return;
       let url: string;
       try {
         url = validateServerOrigin(raw);
       } catch (error) {
-        fail((error as Error).message);
+        fail((error as Error).message, false);
         return;
       }
-      ready = true;
       settled = true;
       clearTimeout(timer);
       child.removeListener("exit", onExit);
