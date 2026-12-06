@@ -41,7 +41,6 @@ Find what you need, copy the install command, reload Pi (`/reload`).
 |---|---|---|
 | [advisor-pi](extensions/advisor-pi/README.md) | `advisor` tool: strategic guidance from a stronger model | `pi install npm:advisor-pi` |
 | [pi-fusion](extensions/pi-fusion/README.md) | `delegate` tool: a persistent cheap sidekick agent, plus compaction-boundary model routing | `pi -e ./extensions/pi-fusion` (not on npm) |
-| [cache-warm](extensions/cache-warm/README.md) | Opt-in keep-alive pings that avoid prompt-cache misses | `pi install npm:cache-warm` |
 | [model-debugger](extensions/model-debugger/README.md) | Log all model requests/responses for provider debugging | `pi install npm:model-debugger` |
 
 ### Skill & themes
@@ -412,32 +411,6 @@ pi -e ./extensions/pi-fusion   # from a clone; npm "pi-fusion" is an unrelated p
 </details>
 
 <details>
-<summary><strong>cache-warm</strong> — prompt-cache keep-alive</summary>
-
-![Cache-warm footer counting down, before and after a warm ping](assets/cache-warm.png)
-
-Keeps the prompt cache alive with hidden keep-alive turns.
-Default is **off**: run `/cache-warm on` to opt in for the current session.
-Keep-alive auto-stops after 30 minutes idle (configurable: `/cache-warm duration 1h`
-or `CACHE_WARM_DURATION`). Pings use `pi.sendMessage()` (not `sendUserMessage` /
-`completeSimple`) and only fire when the session is idle, nothing is queued,
-cache activity has already been seen, and remaining TTL is under 60 seconds
-(`extensions/cache-warm/src/index.ts`). The default 15/hour cap supports this
-four-minute cadence without forcing an expiry. The 5-minute TTL is an Anthropic
-heuristic. Metrics report warm attempts, refreshes, likely avoided misses, and
-estimated net USD saved (gross cache discount minus warm-turn spend; `N/A` when
-rates are missing). See [extensions/cache-warm/README.md](extensions/cache-warm/README.md).
-
-```bash
-pi install npm:cache-warm   # or: pi -e ./extensions/cache-warm
-```
-
-**Commands:** `/cache-warm on`, `/cache-warm off`, `/cache-warm` (toggle),
-`/cache-warm duration [30m|1h|forever]`, `/cache-warm status`, `/cache-warm metrics`
-
-</details>
-
-<details>
 <summary><strong>model-debugger</strong> — request logging</summary>
 
 Logs model requests and responses to `~/.pi/agent/logs/` for debugging
@@ -516,7 +489,6 @@ pi-extensions/
 │   ├── 9router-pi/
 │   ├── advisor-pi/
 │   ├── agy-pi/
-│   ├── cache-warm/
 │   ├── claude-code-pi/
 │   ├── cursor-pi/
 │   ├── grok-pi/

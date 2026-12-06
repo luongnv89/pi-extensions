@@ -199,8 +199,8 @@ work, not a global discount.
 
 Most providers expire a cached prefix after about five minutes. A sidekick that
 sits idle between delegations keeps its context but loses the cache discount on
-the next one. [cache-warm](../cache-warm/README.md) addresses exactly this for
-Pi's main session; pi-fusion deliberately does not duplicate it.
+the next one. pi-fusion deliberately does not send keep-alive pings to warm the
+cache.
 
 ## Install
 
