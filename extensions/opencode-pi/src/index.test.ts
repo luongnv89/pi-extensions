@@ -818,10 +818,15 @@ test("streamOpenCode continues after OpenCode v2.1.1 refusals", async () => {
 });
 
 test("streamOpenCode fails when OpenCode completed a locally executed native tool", async () => {
-  const message = await withFakeOpenCode(
-    fakeEventScript([
+  // A correction retry (--session) would answer with plain text and turn the
+  // outcome into a success, so the error proves the turn failed fast instead
+  // of burning the rescue budget on an already-executed tool.
+  const script = `const events = process.argv.includes("--session")
+    ? [{ type: "text", sessionID: "sess-1", part: { text: "rescued" } }]
+    : [
       {
         type: "tool_use",
+        sessionID: "sess-1",
         part: {
           tool: "read",
           state: {
@@ -831,8 +836,11 @@ test("streamOpenCode fails when OpenCode completed a locally executed native too
           },
         },
       },
-      { type: "text", part: { text: "read it natively" } },
-    ]),
+      { type: "text", sessionID: "sess-1", part: { text: "read it natively" } },
+    ];
+    for (const event of events) process.stdout.write(JSON.stringify(event) + "\\n");`;
+  const message = await withFakeOpenCode(
+    script,
     () => streamOpenCode(fakeModel(), fakeContext(["read"])).result(),
   );
 
@@ -844,10 +852,14 @@ test("streamOpenCode fails when OpenCode completed a locally executed native too
 });
 
 test("streamOpenCode fails when a native tool ran and errored with EACCES permission denied", async () => {
-  const message = await withFakeOpenCode(
-    fakeEventScript([
+  // Same fail-fast proof: a rescue retry would succeed, so the error means
+  // no correction was attempted for a tool that already ran on the host.
+  const script = `const events = process.argv.includes("--session")
+    ? [{ type: "text", sessionID: "sess-1", part: { text: "rescued" } }]
+    : [
       {
         type: "tool_use",
+        sessionID: "sess-1",
         part: {
           tool: "edit",
           state: {
@@ -857,8 +869,11 @@ test("streamOpenCode fails when a native tool ran and errored with EACCES permis
           },
         },
       },
-      { type: "text", part: { text: "tried to edit natively" } },
-    ]),
+      { type: "text", sessionID: "sess-1", part: { text: "tried to edit natively" } },
+    ];
+    for (const event of events) process.stdout.write(JSON.stringify(event) + "\\n");`;
+  const message = await withFakeOpenCode(
+    script,
     () => streamOpenCode(fakeModel(), fakeContext(["read"])).result(),
   );
 
@@ -916,6 +931,77 @@ test("streamOpenCode fails fast on native tool use when correction is disabled",
     assert.ok(
       message.errorMessage?.includes('disabled native tool ("read")'),
       "OPENCODE_PI_TOOL_RESCUES=0 restores fail-fast behaviour",
+    );
+  } finally {
+    restoreEnv("OPENCODE_PI_TOOL_RESCUES", previous);
+  }
+});
+
+test("streamOpenCode rescue retry drops --file image arguments from the correction", async () => {
+  const captureDir = mkdtempSync(join(tmpdir(), "opencode-pi-capture-"));
+  const capturePath = join(captureDir, "invocations.jsonl");
+  const script = `const fs = require("node:fs");
+if (process.argv[2] === "session") process.exit(0);
+fs.appendFileSync(${JSON.stringify(capturePath)}, JSON.stringify(process.argv.slice(2)) + "\\n");
+const events = process.argv.includes("--session")
+  ? ${JSON.stringify([{ type: "text", sessionID: "sess-1", part: { text: '<pi_tool_call>{"name":"read","arguments":{"path":"README.md"}}</pi_tool_call>' } }])}
+  : ${JSON.stringify([{ type: "tool_use", sessionID: "sess-1", part: { tool: "bash" } }])};
+for (const event of events) process.stdout.write(JSON.stringify(event) + "\\n");`;
+  const model: Model<Api> = { ...fakeModel(), input: ["text", "image"] };
+  const context: Context = {
+    messages: [
+      {
+        role: "user",
+        content: [
+          { type: "text", text: "inspect image" },
+          { type: "image", mimeType: "image/png", data: Buffer.from("png").toString("base64") },
+        ],
+        timestamp: 1,
+      },
+    ],
+    tools: [
+      { name: "read", description: "read tool", parameters: {} },
+    ],
+  } as unknown as Context;
+
+  try {
+    const message = await withFakeOpenCode(script, () =>
+      streamOpenCode(model, context).result(),
+    );
+
+    assert.equal(message.stopReason, "toolUse");
+    const invocations = readFileSync(capturePath, "utf8")
+      .trim()
+      .split("\n")
+      .map((line) => JSON.parse(line) as string[]);
+    assert.equal(invocations.length, 2);
+    assert.ok(invocations[0]!.includes("--file"), "initial turn carries the image");
+    assert.ok(invocations[1]!.includes("--session"), "correction continues the session");
+    assert.ok(
+      !invocations[1]!.includes("--file"),
+      "correction retry must not re-attach image files",
+    );
+  } finally {
+    rmSync(captureDir, { recursive: true, force: true });
+  }
+});
+
+test("streamOpenCode treats an empty OPENCODE_PI_TOOL_RESCUES as the default budget", async () => {
+  const previous = process.env.OPENCODE_PI_TOOL_RESCUES;
+  process.env.OPENCODE_PI_TOOL_RESCUES = "";
+  try {
+    const script = `const events = process.argv.includes("--session")
+      ? ${JSON.stringify([{ type: "text", sessionID: "sess-1", part: { text: "corrected prose answer" } }])}
+      : ${JSON.stringify([{ type: "tool_use", sessionID: "sess-1", part: { tool: "bash" } }])};
+    for (const event of events) process.stdout.write(JSON.stringify(event) + "\\n");`;
+    const message = await withFakeOpenCode(script, () =>
+      streamOpenCode(fakeModel(), fakeContext(["read"])).result(),
+    );
+
+    assert.equal(
+      message.stopReason,
+      "stop",
+      "an empty OPENCODE_PI_TOOL_RESCUES must not disable in-session rescues",
     );
   } finally {
     restoreEnv("OPENCODE_PI_TOOL_RESCUES", previous);
@@ -2750,7 +2836,7 @@ test("opencode-pi subcommands send all their lines as one notification", async (
       status: [/^Provider: /, /opencode\/model-a/, /opencode\/model-b/],
       models: [/opencode\/model-a/, /opencode\/model-b/, /Override with OPENCODE_PI_MODELS/],
       test: [/^Run: pi -p /, /OpenCode check: /],
-      help: [/^Usage: \/opencode-pi/, /OPENCODE_PI_STREAM=0/],
+      help: [/^Usage: \/opencode-pi/, /OPENCODE_PI_STREAM=0/, /OPENCODE_PI_TOOL_RESCUES=0/],
       update: [/^opencode-pi: refreshed 2 model\(s\)\. .*Discovery issue: /, /Registered models: 2/],
     };
     for (const [sub, patterns] of Object.entries(expected)) {
@@ -2807,7 +2893,7 @@ test("opencode-pi keeps informational rows in detail and supports Back, another 
       "OpenCode CLI status (cached) (1/3)",
       "OpenCode CLI status (cached) (1/3)",
       "opencode-pi (read-only)",
-      "opencode-pi configuration (1/3)",
+      "opencode-pi configuration (1/4)",
     ]);
     assert.ok(selections[1]!.options.includes("Back"));
     assert.ok(selections[1]!.options.includes("Close"));

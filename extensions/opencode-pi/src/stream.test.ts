@@ -510,6 +510,97 @@ test("streamOpenCode fails a streamed turn when an OpenCode tool executed", asyn
   assert.match(error.error.errorMessage ?? "", /disabled native tool \("bash"\)/);
 });
 
+// Replays `firstEvents` for the initial prompt and `correctionEvents` once the
+// in-session correction (which mentions the native tool call) arrives.
+function rescueServer(config: {
+  capturePath?: string;
+  firstEvents: unknown[];
+  correctionEvents: unknown[];
+}): string {
+  return fakeServer({ capturePath: config.capturePath, events: config.firstEvents }).replace(
+    "for (const event of config.events) {",
+    "const events = /You invoked OpenCode's native/.test(entry.body.parts.at(-1).text) ? " +
+      JSON.stringify(config.correctionEvents) +
+      " : config.events;\n    for (const event of events) {",
+  );
+}
+
+function disabledToolError(id: string, tool: string) {
+  return {
+    type: "message.part.updated",
+    properties: {
+      part: {
+        id,
+        messageID: "msg_reply",
+        type: "tool",
+        tool,
+        state: { status: "error", error: `Tool ${tool} is disabled` },
+      },
+    },
+  };
+}
+
+test("streamOpenCode rescues an unexecuted native tool error in-session and streams the plain-text reply", async () => {
+  await withCapture(async (capturePath) => {
+    const model: Model<Api> = { ...fakeModel(), input: ["text", "image"] };
+    const context: Context = {
+      messages: [
+        {
+          role: "user",
+          content: [
+            { type: "text", text: "look" },
+            { type: "image", mimeType: "image/png", data: Buffer.from("png").toString("base64") },
+          ],
+          timestamp: 1,
+        },
+      ],
+    };
+    const script = rescueServer({
+      capturePath,
+      firstEvents: [disabledToolError("prt_tool", "bash")],
+      correctionEvents: [textPart("prt_rescue", "rescued plain text answer")],
+    });
+    const message = await withFakeOpenCode(script, () =>
+      streamOpenCode(model, context).result(),
+    );
+
+    assert.equal(message.stopReason, "stop", message.errorMessage);
+    const text = message.content.find((part) => part.type === "text");
+    if (text?.type !== "text") return assert.fail("expected a text block");
+    assert.equal(text.text, "rescued plain text answer");
+
+    const [first, second] = prompts(capturePath);
+    assert.equal(prompts(capturePath).length, 2, "initial turn plus one correction");
+    assert.ok(
+      first?.body.parts.some((part: any) => part.type === "file"),
+      "initial turn carries the image file part",
+    );
+    assert.ok(
+      second?.body.parts.every((part: any) => part.type === "text"),
+      "correction retry is text-only and must not re-attach image file parts",
+    );
+    assert.match(second?.body.parts.at(-1).text, /native "bash" tool/);
+    assert.equal(second?.path, first?.path, "correction continues the same session");
+  });
+});
+
+test("streamOpenCode rescues an unexecuted native tool error into a Pi tool call", async () => {
+  const marker = '<pi_tool_call>{"name":"read","arguments":{"path":"a.txt"}}</pi_tool_call>';
+  const script = rescueServer({
+    firstEvents: [disabledToolError("prt_tool", "bash")],
+    correctionEvents: [textPart("prt_rescue", marker)],
+  });
+  const message = await withFakeOpenCode(script, () =>
+    streamOpenCode(fakeModel(), fakeContext(["read"])).result(),
+  );
+
+  assert.equal(message.stopReason, "toolUse", message.errorMessage);
+  const call = message.content.find((part) => part.type === "toolCall");
+  if (call?.type !== "toolCall") return assert.fail("expected a toolCall block");
+  assert.equal(call.name, "read");
+  assert.deepEqual(call.arguments, { path: "a.txt" });
+});
+
 test("streamOpenCode reports session errors from the server", async () => {
   const events = await collect(
     fakeServer({ events: [{ type: "session.error", properties: { error: { name: "APIError", data: { message: "rate limited" } } } }] }),

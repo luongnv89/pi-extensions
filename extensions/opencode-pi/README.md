@@ -109,6 +109,7 @@ This queries OpenCode for model metadata (`opencode api GET /api/model` on OpenC
 | `OPENCODE_PI_BIN`    | Override the OpenCode executable path. Defaults to `opencode`.                                      |
 | `OPENCODE_PI_MODELS` | Comma- or space-separated model list to register. Values without `/` are prefixed with `opencode/`. Registers immediately with conservative fallback metadata (skipping discovery so startup never pays a discovery timeout); run `/opencode-pi update` to enrich these models with real capabilities and cost from discovery. |
 | `OPENCODE_PI_STREAM` | Set to `0` to run OpenCode v1 turns through `opencode run` instead of streaming them through `opencode serve`. Has no effect on OpenCode v2, which never streams. |
+| `OPENCODE_PI_TOOL_RESCUES` | In-session correction retries when a model fires one of OpenCode's disabled native tools without executing it. Defaults to `2`; set to `0` to fail the turn immediately instead of retrying. |
 
 Example:
 
@@ -175,7 +176,7 @@ npm test
 - OpenCode v2 also renamed the agent's permission fields (`permission` → `permissions`, `bash` → `shell`, `task` → `subagent`), so the extension writes a dialect-specific agent definition. A deny-all agent cannot call the free models on either version, because OpenCode's free-tier gateway rejects a request that declares no tools; both definitions keep one inert `read` rule that asks for approval, so the request stays valid, and the ask is always rejected (by `opencode run`, or by the bridge on the streaming path) so the read never executes.
 - A cold OpenCode service answers the first `opencode api` call with an empty model list while it warms up, so the API attempt retries once after a short delay before the extension falls back.
 - Reasoning levels are exposed only for variants reported by OpenCode; models without variants do not claim selectable thinking levels.
-- If OpenCode ever executes one of its own tools, the extension fails the turn instead of hiding it. A tool that OpenCode itself refused (the agent denies them, so they never run) is not a failure — the model gets the refusal and can retry with a Pi marker.
+- If OpenCode ever executes one of its own tools — the call completed, or it ran and failed with an OS-level error such as `EACCES` — the extension fails the turn instead of hiding it. A tool that OpenCode itself refused (the agent denies them, so they never run) is not a failure — the model gets the refusal and can retry with a Pi marker. A non-refused native tool attempt that never executed is retried with an in-session correction up to `OPENCODE_PI_TOOL_RESCUES` times (default `2`; set it to `0` to fail fast instead), and only an exhausted budget fails the turn.
 - Free-model access is an OpenCode-side policy: a model can be restricted (geo, account, or a paused free period) and then every request fails with OpenCode's own error. Pick another model from `/opencode-pi models` when that happens.
 
 ## Terms of service analysis
