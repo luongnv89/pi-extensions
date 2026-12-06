@@ -155,10 +155,8 @@ function dedupe(values: string[]): string[] {
 
 export type CursorPiMode = "ask" | "plan" | "agent";
 
-function hasWord(text: string, word: string, ignoreCase = true): boolean {
-  const escaped = word.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-  const flags = ignoreCase ? "iu" : "u";
-  return new RegExp(`(?<![\\p{L}\\p{N}_])${escaped}(?![\\p{L}\\p{N}_])`, flags).test(text);
+function configuredCursorMode(): CursorPiMode {
+  return process.env.CURSOR_PI_MODE?.trim().toLowerCase() === "agent" ? "agent" : "ask";
 }
 
 /** Last user turn text from Pi context (current request). */
@@ -170,39 +168,19 @@ export function extractLatestUserText(messages: Message[]): string {
   return "";
 }
 
-/**
- * Infer Cursor CLI mode from the latest user message.
- * Default: agent. Explicit ask/plan cues win; plan also matches plan/план in the request.
- */
+/** Honor explicit ask/plan prefixes in the latest user message. */
 export function resolveCursorModeFromText(text: string): CursorPiMode {
   const trimmed = text.trim();
-  if (!trimmed) return "agent";
-  const lower = trimmed.toLowerCase();
 
-  if (
-    /^\/ask\b/i.test(trimmed) ||
-    /\bask\s+mode\b/i.test(lower) ||
-    /\bmode\s*[:=]\s*ask\b/i.test(lower) ||
-    (hasWord(trimmed, "режим") && hasWord(trimmed, "ask")) ||
-    /\bin\s+ask\s+mode\b/i.test(lower) ||
-    /\buse\s+ask\b/i.test(lower)
-  ) {
+  if (/^(?:\/ask|(?:use\s+)?ask\s+mode|mode\s*[:=]\s*ask|режим\s+ask)(?=$|[\s:,.!?])/iu.test(trimmed)) {
     return "ask";
   }
 
-  if (
-    /^\/plan\b/i.test(trimmed) ||
-    /\bplan\s+mode\b/i.test(lower) ||
-    /\bmode\s*[:=]\s*plan\b/i.test(lower) ||
-    (hasWord(trimmed, "режим") && (hasWord(trimmed, "план") || hasWord(trimmed, "plan"))) ||
-    /\bin\s+plan\s+mode\b/i.test(lower) ||
-    hasWord(trimmed, "план") ||
-    /\bplan\b/i.test(lower)
-  ) {
+  if (/^(?:\/plan|(?:use\s+)?plan\s+mode|mode\s*[:=]\s*plan|режим\s+(?:план|plan))(?=$|[\s:,.!?])/iu.test(trimmed)) {
     return "plan";
   }
 
-  return "agent";
+  return configuredCursorMode();
 }
 
 export function resolveCursorModeFromContext(context: Pick<Context, "messages">): CursorPiMode {
@@ -238,19 +216,15 @@ export function streamJsonEnabled(): boolean {
   return true;
 }
 
-export function buildCursorArgs(modelId: string, mode: CursorPiMode = "agent"): string[] {
+export function buildCursorArgs(modelId: string, mode = configuredCursorMode()): string[] {
   const args = ["-p", "--model", modelId, "--trust"];
   if (streamJsonEnabled()) {
     args.push("--output-format", "stream-json", "--stream-partial-output");
   } else {
     args.push("--output-format", "text");
   }
-  if (mode === "ask" || mode === "plan") {
-    args.push("--mode", mode);
-    return args;
-  }
-  // agent: omit --mode so cursor-agent -p gets full tool access (shell, write, etc.)
-  args.push("-f");
+  if (mode === "agent") args.push("--sandbox", "enabled");
+  else args.push("--mode", mode);
   return args;
 }
 
@@ -388,8 +362,6 @@ export function processCursorStreamEvent(
         handlers.onTextDelta?.(chunk);
         break;
       }
-      if (state.segment === chunk) break;
-      if (chunk.length > 0 && state.segment.endsWith(chunk) && state.segment.length > chunk.length) break;
       state.segment += chunk;
       state.assistant += chunk;
       handlers.onTextDelta?.(chunk);
@@ -503,6 +475,23 @@ function closeTextBlock(
   bridge.textOpen = false;
 }
 
+function finishStreamText(
+  output: AssistantMessage,
+  stream: AssistantMessageEventStream,
+  bridge: StreamBridgeState,
+  responseText: string,
+) {
+  const proseText = responseText.replace(/<pi_tool_call>[\s\S]*?<\/pi_tool_call>/g, "");
+  if (bridge.textIndex !== undefined) {
+    // Live text can contain tool previews or differ from the CLI's final result.
+    const block = output.content[bridge.textIndex];
+    if (block?.type === "text") block.text = proseText.trim() ? proseText : "";
+  } else if (proseText.trim()) {
+    appendTextDelta(output, stream, bridge, proseText);
+  }
+  closeTextBlock(output, stream, bridge);
+}
+
 function finalizeAssistantResponse(
   output: AssistantMessage,
   stream: AssistantMessageEventStream,
@@ -512,24 +501,8 @@ function finalizeAssistantResponse(
   prompt: string,
 ) {
   closeThinkingBlock(output, stream, bridge);
-  const proseText = responseText.replace(/<pi_tool_call>[\s\S]*?<\/pi_tool_call>/g, "").trim();
+  finishStreamText(output, stream, bridge, responseText);
   const toolCalls = parseToolCalls(responseText);
-
-  if (bridge.textIndex !== undefined) {
-    const block = output.content[bridge.textIndex];
-    if (block?.type === "text") {
-      block.text = block.text.replace(/<pi_tool_call>[\s\S]*?<\/pi_tool_call>/g, "").trimEnd();
-      if (!block.text.trim() && proseText) block.text = proseText;
-    }
-    if (bridge.textOpen) closeTextBlock(output, stream, bridge);
-  } else if (proseText) {
-    const contentIndex = output.content.length;
-    output.content.push({ type: "text", text: proseText });
-    stream.push({ type: "text_start", contentIndex, partial: output });
-    stream.push({ type: "text_delta", contentIndex, delta: proseText, partial: output });
-    stream.push({ type: "text_end", contentIndex, content: proseText, partial: output });
-  }
-
   setEstimatedUsage(model, output, prompt, responseText);
 
   if (toolCalls.length > 0) {
@@ -594,7 +567,7 @@ async function consumeCursorTextResponse(
 }
 
 function cursorModeLabel(mode: CursorPiMode): string {
-  if (mode === "agent") return "agent (default -p, full Cursor tools)";
+  if (mode === "agent") return "agent (opt-in, sandbox enabled)";
   return mode;
 }
 
@@ -698,12 +671,12 @@ export function buildPrompt(
   const sections: string[] = [];
   const modeLine =
     mode === "agent"
-      ? "The extension invokes Cursor with `cursor-agent -p -f` (no --mode): Cursor may use its own tools (shell, edits) directly."
+      ? "The extension invokes Cursor with `cursor-agent -p --sandbox enabled` (no --mode)."
       : `The extension invokes Cursor with \`cursor-agent -p --mode ${mode}\` for each model turn.`;
 
   const executionLine =
     mode === "agent"
-      ? "Cursor may run shell and edits itself. Prefer Cursor tools for SSH, git, and quick checks. Pi tools remain available via <pi_tool_call> when you need Pi MCP or Pi-specific behavior."
+      ? "Cursor may use its own tools subject to its permissions and sandbox. Pi tools remain available via <pi_tool_call>."
       : mode === "plan"
         ? 'Cursor runs in read-only "plan" mode: analyze and propose plans; do not edit files or run commands via Cursor tools.'
         : 'Cursor runs in read-only "ask" mode: it must not edit files or run commands itself. Pi, not Cursor, executes real file, shell, network, and MCP actions.';
@@ -1071,6 +1044,7 @@ function streamCursorCli(
       stream.end();
     } catch (error) {
       if (timer && !settled) clearTimeout(timer);
+      if (useStreamJson) finishStreamText(output, stream, bridge, accumulator.assistant);
       output.stopReason = options?.signal?.aborted ? "aborted" : "error";
       output.errorMessage = setupGuidance(error instanceof Error ? error.message : String(error));
       stream.push({ type: "error", reason: output.stopReason, error: output });
@@ -1104,15 +1078,16 @@ function registerCursorProvider(pi: ExtensionAPI) {
   });
 }
 
-function statusLines(status?: CliStatus, auth?: CliStatus, mode: CursorPiMode = "agent"): string[] {
+function statusLines(status?: CliStatus, auth?: CliStatus): string[] {
+  const mode = configuredCursorMode();
   const lines = [
     `Provider: ${PROVIDER_ID}`,
     `Cursor binary: ${cursorBin()}`,
-    `Cursor mode: ${cursorModeLabel(mode)} (per-turn: default agent; ask/plan from latest user message)`,
+    `Cursor default mode: ${cursorModeLabel(mode)} (explicit ask/plan prefixes override it)`,
     `Transport: local \`cursor-agent -p\` (${streamJsonEnabled() ? "stream-json, live progress" : "text mode; set CURSOR_PI_STREAM=1"})`,
     "Fallbacks: none (no HTTP API or built-in Pi provider)",
     mode === "agent"
-      ? "Own Cursor tools: enabled (-f); Pi <pi_tool_call> still available"
+      ? "Own Cursor tools: subject to Cursor permissions and sandbox"
       : `Own Cursor tools: read-only ${mode} mode`,
     "Tool calling: prompt-bridged via <pi_tool_call> markers executed by Pi",
     `Registered models: ${registeredModels.length}`,
@@ -1166,7 +1141,7 @@ export default function cursorPiExtension(pi: ExtensionAPI) {
     }
 
     ctx.ui.notify(
-      `cursor-pi: ready (${lastCliStatus.summary}, ${auth.summary}); mode per user message (default agent). Registered ${registeredModels.length} model(s). Use /model → ${PROVIDER_ID}.`,
+      `cursor-pi: ready (${lastCliStatus.summary}, ${auth.summary}); default mode: ${cursorModeLabel(configuredCursorMode())}. Registered ${registeredModels.length} model(s). Use /model → ${PROVIDER_ID}.`,
       "info",
     );
   });
@@ -1263,7 +1238,7 @@ export default function cursorPiExtension(pi: ExtensionAPI) {
         ctx.ui.notify("Usage: /cursor-pi [status|verify|usage|models|test|help]", "info");
         ctx.ui.notify("Set CURSOR_PI_BIN to override the cursor-agent executable.", "info");
         ctx.ui.notify('Set CURSOR_PI_MODELS="auto,composer-2.5" for comma-separated Cursor model ids.', "info");
-        ctx.ui.notify("Mode: agent by default; latest user message with plan/план → plan; explicit ask → ask.", "info");
+        ctx.ui.notify("Mode: read-only ask by default. Set CURSOR_PI_MODE=agent to opt in, or start a turn with /ask or /plan.", "info");
         ctx.ui.notify("Streaming: on by default (CURSOR_PI_STREAM=0 disables stream-json).", "info");
         ctx.ui.notify("Set CURSOR_PI_TIMEOUT_MS for per-turn timeout and CURSOR_PI_CONTEXT_WINDOW to override advertised context.", "info");
         ctx.ui.notify("Every provider call spawns local `cursor-agent -p`; there is no API fallback.", "info");

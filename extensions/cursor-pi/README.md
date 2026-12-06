@@ -1,6 +1,6 @@
 # cursor-pi
 
-`cursor-pi` registers a `cursor-cli` provider in Pi and delegates every model call to the local Cursor CLI (`cursor-agent -p`). Mode is configurable: **agent** (default, full Cursor tools), **ask**, or **plan**.
+`cursor-pi` registers a `cursor-cli` provider in Pi and delegates every model call to the local Cursor CLI (`cursor-agent -p`). Cursor uses read-only **ask** mode by default, with explicit **plan** mode and opt-in **agent** mode.
 
 This extension is intentionally a CLI bridge. It does **not** use Cursor's HTTP API or Pi's built-in providers as a fallback. If `cursor-agent` is missing, not logged in, or fails, the Pi model turn fails with setup guidance instead of silently using another transport.
 
@@ -63,11 +63,11 @@ Bundled model aliases mirror common `cursor-agent models` ids:
 
 | Pi provider | Pi model id | Passed to Cursor CLI |
 |-------------|-------------|----------------------|
-| `cursor-cli` | `auto` | `cursor-agent -p --model auto --trust -f` (agent mode) |
-| `cursor-cli` | `composer-2.5` | `cursor-agent -p --model composer-2.5 --trust -f` |
-| `cursor-cli` | `gpt-5.3-codex-high` | `cursor-agent -p --model gpt-5.3-codex-high --trust -f` |
-| `cursor-cli` | `claude-sonnet-5-thinking-xhigh` | `cursor-agent -p --model claude-sonnet-5-thinking-xhigh --trust -f` |
-| `cursor-cli` | `gemini-3.7-flash-high` | `cursor-agent -p --model gemini-3.7-flash-high --trust -f` |
+| `cursor-cli` | `auto` | `--model auto` |
+| `cursor-cli` | `composer-2.5` | `--model composer-2.5` |
+| `cursor-cli` | `gpt-5.3-codex-high` | `--model gpt-5.3-codex-high` |
+| `cursor-cli` | `claude-sonnet-5-thinking-xhigh` | `--model claude-sonnet-5-thinking-xhigh` |
+| `cursor-cli` | `gemini-3.7-flash-high` | `--model gemini-3.7-flash-high` |
 
 Run `cursor-agent models` (or `/cursor-pi models`) to see every id available on your account; effort variants like `*-fast`, `*-xhigh` are separate model ids.
 
@@ -76,20 +76,22 @@ Run `cursor-agent models` (or `/cursor-pi models`) to see every id available on 
 By default each turn uses `cursor-agent -p --output-format stream-json --stream-partial-output`:
 
 - assistant text streams into the Pi transcript as it is generated;
-- Cursor shell/tools show as `**cursor** \`$ command\`` lines with stdout previews;
+- Cursor tool status and shell previews appear while the turn runs. Only the final answer is saved and replayed as assistant text;
 - thinking streams into Pi thinking blocks (hidden when `hideThinkingBlock` is on).
 
 Disable with `CURSOR_PI_STREAM=0` (falls back to plain text transport).
 
 ### Execution mode (per turn)
 
-Mode is chosen from the **latest user message** each turn (no env var):
+Start the **latest user message** with an explicit mode cue to override the default for that turn:
 
 | Mode | When |
 |------|------|
-| `agent` (default) | Normal requests — `cursor-agent -p -f` with full Cursor tools |
-| `plan` | Message contains `plan`, `план`, `/plan`, `plan mode`, `режим план`, etc. |
-| `ask` | Explicit only: `/ask`, `ask mode`, `mode: ask`, `режим ask`, … |
+| `ask` (default) | Normal requests, or a prefix such as `ask mode:`, `/ask`, `mode: ask`, or `режим ask`. |
+| `plan` | A prefix such as `plan mode:`, `/plan`, `mode: plan`, or `режим план`. Mentioning a plan in a request doesn't switch modes. |
+| `agent` (opt-in) | Set `CURSOR_PI_MODE=agent`. Without an explicit ask or plan prefix, Cursor runs with `--sandbox enabled` and follows its normal permissions. |
+
+In the Pi TUI, the plain-text prefixes `ask mode:` and `plan mode:` also work without relying on slash-command handling.
 
 Print-mode smoke test:
 
@@ -134,6 +136,7 @@ The same checks run on demand via `/cursor-pi verify` and `/cursor-pi status`. S
 | -------------------- | ----------- |
 | `CURSOR_PI_BIN` | Override the Cursor CLI executable path. Defaults to `cursor-agent`. |
 | `CURSOR_PI_MODELS` | Comma- or space-separated model ids to register. Defaults to `auto,composer-2.5,gpt-5.3-codex-high,claude-sonnet-5-thinking-xhigh,gemini-3.7-flash-high`. |
+| `CURSOR_PI_MODE` | Defaults to `ask`. Set to `agent` to opt into Cursor's own editing and permitted shell commands. |
 | `CURSOR_PI_STREAM` | `1` (default): `stream-json` with live progress. Set `0` for legacy `--output-format text`. |
 | `CURSOR_PI_TIMEOUT_MS` | Per-turn `cursor-agent -p` timeout in milliseconds. Defaults to 300000. |
 | `CURSOR_PI_CONTEXT_WINDOW` | Override the advertised context window in tokens. Defaults to 272000. |
@@ -149,12 +152,12 @@ CURSOR_PI_MODELS="auto,gpt-5.3-codex-xhigh-fast" pi
 For each Pi model turn, the extension:
 
 1. Serializes Pi's system prompt, conversation transcript, and available tool schemas into one text prompt.
-2. Spawns the local Cursor CLI with `cursor-agent -p --output-format text --model <selected>` plus mode flags (`-f` for agent, or `--mode ask|plan`).
+2. Spawns `cursor-agent -p --model <selected>` with the configured output format and `--mode ask`, `--mode plan`, or `--sandbox enabled`.
 3. Writes the serialized prompt to Cursor over stdin.
-4. Converts Cursor stdout into a Pi assistant text message, or converts `<pi_tool_call>{...}</pi_tool_call>` markers into native Pi tool calls.
+4. In streaming mode, displays partial output and builds the final assistant text from the `result` event (or accumulated assistant deltas if no result arrives). `<pi_tool_call>{...}</pi_tool_call>` markers in the response become native Pi tool calls.
 5. Emits a clear assistant error if the CLI is missing, exits non-zero, is aborted, or times out.
 
-In `ask`/`plan` mode, Cursor runs read-only so its own tools never edit files or run shell commands. In `agent` mode, Cursor may use its native tools (`-f`); Pi tool schemas are still included in the prompt, and `<pi_tool_call>{...}</pi_tool_call>` markers are handed back to Pi for Pi-native tool execution.
+In `ask`/`plan` mode, Pi is responsible for any actions requested through `<pi_tool_call>` markers. In `agent` mode, Cursor can also use its own tools under Cursor's sandbox and permissions.
 
 ## Notes and limitations
 
