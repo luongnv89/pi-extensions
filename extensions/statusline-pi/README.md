@@ -36,7 +36,8 @@ Context zone icons change with usage:
 - Replaces Pi's default footer with a compact responsive statusline.
 - Uses one line when the terminal is wide enough, then wraps into multiple width-safe
   lines on narrow terminals so long branch names do not hide context, speed, or model details.
-- Refreshes git change count and host CPU/memory usage every 5 seconds.
+- Samples host CPU/memory usage in-process every 10 seconds and only re-renders when the rounded percentages change.
+- Refreshes git state asynchronously (never blocking the event loop) with `git --no-optional-locks status --porcelain`, so background polling never takes `.git/index.lock` or races your own `git add`/`git commit`. Git refreshes are event-driven: prompt submit, tool results (coalesced behind a 1.5 s debounce into a single status call), agent end, `!` shell commands, and branch changes, with a 60 second fallback poll. At most one git refresh runs at a time; overlapping triggers merge into a single queued follow-up.
 - Shows **CPU** and **MEM** utilization for the local machine (`CPU 42% · MEM 68%`). CPU is derived from `os.cpus()` time deltas (omitted until the second sample). Memory is `(total - free) / total`. Colors follow the same thresholds as other indicators: default success, warning at ≥85%, error at ≥95%.
 - Set `STATUSLINE_PI_CONTEXT=used` to show consumed context tokens and percentage instead of the default remaining context.
 - Shows average model response speed as output tokens per second (`tps`) across completed assistant responses.
@@ -44,8 +45,9 @@ Context zone icons change with usage:
 - Shows an **estimated accumulated session cost** in USD, summed from each assistant response's token usage (`input`, `output`, `cache-read`, `cache-write`) and the active model's per-million token rates from Pi's model catalog (aligned with [pi.dev/models](https://pi.dev/models)). This is an estimate only—actual billing may differ by provider, discounts, or OAuth subscriptions.
 - Updates the cost after each assistant response and when you switch models; omits the cost segment when the active model has no pricing, and displays `cost ?` when usage was reported without a computable price.
 - Includes the active assistant response in the average while it is streaming, then keeps the completed average visible while idle.
-- Checks for a GitHub PR associated with the current branch every 60 seconds using `gh pr view`.
+- Checks for a GitHub PR associated with the current branch using `gh pr view` on branch change, then backs off to every 2 minutes while the branch has no PR and every 10 minutes once a PR is found. A PR lookup that finishes after the branch already switched is dropped, so a stale PR number never appears on the new branch.
 - Omits the PR segment when `gh` is unavailable or the branch has no PR.
+- Caches context usage and rendered footer lines: keystroke re-renders and streaming token deltas reuse the cache instead of recomputing, and the cache is only rebuilt when width, model, git state, extension statuses, or context usage actually change.
 
 ## Commands
 
