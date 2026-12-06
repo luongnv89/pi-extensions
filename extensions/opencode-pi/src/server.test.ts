@@ -22,7 +22,13 @@ function fakeChild() {
   return child;
 }
 
-const fakeSpawn = (child: ChildProcess) => (() => child) as unknown as typeof spawn;
+type SpawnOptions = { env?: NodeJS.ProcessEnv };
+
+const fakeSpawn = (child: ChildProcess, onOptions?: (options: SpawnOptions) => void) =>
+  ((_command: string, _args: readonly string[], options: SpawnOptions) => {
+    onOptions?.(options);
+    return child;
+  }) as unknown as typeof spawn;
 
 test("validateServerOrigin accepts every loopback form the server can report", () => {
   for (const url of [
@@ -75,6 +81,93 @@ test("launch rejects a non-loopback banner before resolving a server", async () 
   child.stdout.emit("data", Buffer.from("listening on https://evil.example:4096\n"));
   await assert.rejects(started, /non-loopback origin/);
   assert.equal(killed, true, "the rejected server is stopped");
+});
+
+test("launch rejects a banner with URL credentials without echoing it", async () => {
+  const child = fakeChild();
+  let killCount = 0;
+  child.kill = () => {
+    killCount += 1;
+    return true;
+  };
+  const started = launch("opencode", {}, fakeSpawn(child));
+  const banner = "listening on http://opencode:hunter2@127.0.0.1:4096\n";
+  child.stdout.emit("data", Buffer.from(banner));
+  await assert.rejects(started, (error: Error) => {
+    assert.match(error.message, /credentials/);
+    assert.ok(!error.message.includes("hunter2"), "the URL password is never echoed");
+    assert.ok(!error.message.includes("listening on"), "the raw banner is never echoed");
+    return true;
+  });
+  assert.equal(killCount, 1, "the rejected server is stopped once");
+});
+
+test("launch redacts the generated password from startup failure output", async () => {
+  const child = fakeChild();
+  let password = "";
+  const started = launch(
+    "opencode",
+    {},
+    fakeSpawn(child, (options) => {
+      password = options.env?.OPENCODE_SERVER_PASSWORD ?? "";
+    }),
+  );
+  assert.ok(password, "the server password is passed to the child");
+  child.stdout.emit(
+    "data",
+    Buffer.from(`OPENCODE_SERVER_PASSWORD=${password}\npassword=${password}\n${password}\n`),
+  );
+  child.emit("exit", 1);
+  await assert.rejects(started, (error: Error) => {
+    assert.ok(!error.message.includes(password), "no form of the password survives");
+    assert.ok(error.message.includes("***"), "redaction markers remain visible");
+    return true;
+  });
+});
+
+test("launch redacts the password before slicing startup output", async () => {
+  const child = fakeChild();
+  let password = "";
+  const started = launch(
+    "opencode",
+    {},
+    fakeSpawn(child, (options) => {
+      password = options.env?.OPENCODE_SERVER_PASSWORD ?? "";
+    }),
+  );
+  assert.equal(password.length, 48);
+  const filler = "x".repeat(20_000 - 16);
+  child.stdout.emit("data", Buffer.from(`${password}${filler}`));
+  child.emit("exit", 1);
+  await assert.rejects(started, (error: Error) => {
+    assert.ok(!error.message.includes(password), "the full password does not survive");
+    assert.ok(!error.message.includes(password.slice(-16)), "no password suffix survives slicing");
+    return true;
+  });
+});
+
+test("launch ignores trailing output and exit after rejecting a banner", async () => {
+  const child = fakeChild();
+  let killCount = 0;
+  child.kill = () => {
+    killCount += 1;
+    return true;
+  };
+  const started = launch("opencode", {}, fakeSpawn(child));
+  child.stdout.emit("data", Buffer.from("listening on http://opencode:hunter2@127.0.0.1:4096\n"));
+  await assert.rejects(started, /credentials/);
+  child.stdout.emit("data", Buffer.from("trailing output\nlistening on http://127.0.0.1:4096\n"));
+  child.emit("exit", 1);
+  assert.equal(killCount, 1, "failure cleanup does not kill the child again");
+});
+
+test("launch buffers a banner split mid-URL across stdout chunks", async () => {
+  const child = fakeChild();
+  const started = launch("opencode", {}, fakeSpawn(child));
+  child.stdout.emit("data", Buffer.from("listening on http://127.0.0.1:40"));
+  child.stdout.emit("data", Buffer.from("96\n"));
+  const server = await started;
+  assert.equal(server.url, "http://127.0.0.1:4096");
 });
 
 test("launch resolves a loopback banner and only then builds the authorization", async () => {
