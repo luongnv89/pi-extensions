@@ -1,14 +1,23 @@
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import cursorPiExtension, {
   buildCursorArgs,
   buildPrompt,
   configuredModels,
+  createCursorStreamAccumulator,
+  formatCursorToolStarted,
   formatUsageLines,
   parseAboutText,
+  parseCursorStreamLine,
   parseModelsList,
   parseToolCalls,
+  processCursorStreamEvent,
   PROVIDER_ID,
+  resolveCursorModeFromContext,
+  resolveCursorModeFromText,
   showCursorPanelList,
 } from "../dist/index.js";
 
@@ -91,17 +100,185 @@ describe("cursor-pi helpers", () => {
     assert.equal(models[2].name, "Codex 5.3 High");
   });
 
-  it("builds strict print-mode args in read-only ask mode", () => {
+  it("defaults to read-only ask mode", () => {
+    assert.equal(resolveCursorModeFromText("fix the bug in auth"), "ask");
     assert.deepEqual(buildCursorArgs("auto"), [
       "-p",
-      "--output-format",
-      "text",
       "--model",
       "auto",
+      "--trust",
+      "--output-format",
+      "stream-json",
+      "--stream-partial-output",
       "--mode",
       "ask",
-      "--trust",
     ]);
+  });
+
+  it("opts into sandboxed agent mode only through configuration", (t) => {
+    const previous = process.env.CURSOR_PI_MODE;
+    t.after(() => {
+      if (previous === undefined) delete process.env.CURSOR_PI_MODE;
+      else process.env.CURSOR_PI_MODE = previous;
+    });
+
+    process.env.CURSOR_PI_MODE = "invalid";
+    assert.equal(resolveCursorModeFromText("fix the bug in auth"), "ask");
+    assert.equal(resolveCursorModeFromText("/agent fix the bug in auth"), "ask");
+
+    process.env.CURSOR_PI_MODE = "agent";
+    assert.equal(resolveCursorModeFromText("fix the bug in auth"), "agent");
+    assert.equal(resolveCursorModeFromText("/ask explain auth"), "ask");
+    assert.equal(resolveCursorModeFromText("/plan refactor auth"), "plan");
+    assert.equal(resolveCursorModeFromText("I want to ask you about auth"), "agent");
+    assert.equal(resolveCursorModeFromText("test how ask mode works"), "agent");
+    assert.deepEqual(buildCursorArgs("auto"), [
+      "-p", "--model", "auto", "--trust", "--output-format", "stream-json", "--stream-partial-output",
+      "--sandbox", "enabled",
+    ]);
+  });
+
+  it("requires an explicit plan mode prefix", () => {
+    assert.equal(resolveCursorModeFromText("/plan refactor auth"), "plan");
+    assert.equal(resolveCursorModeFromText("режим план: подготовь миграцию"), "plan");
+    assert.equal(resolveCursorModeFromText("use plan mode for this"), "plan");
+    for (const prompt of ["implement the plan", "fix the billing plan bug", "составь план миграции", "explain plan mode", "/plan-file"]) {
+      assert.equal(resolveCursorModeFromText(prompt), "ask", prompt);
+    }
+  });
+
+  it("infers ask mode only when explicitly requested", () => {
+    assert.equal(resolveCursorModeFromText("ask mode: what does this function do?"), "ask");
+    assert.equal(resolveCursorModeFromText("/ask explain auth flow"), "ask");
+  });
+
+  it("resolves mode from Pi context messages", () => {
+    assert.equal(
+      resolveCursorModeFromContext({
+        messages: [
+          { role: "user", content: "hello" },
+          { role: "assistant", content: [{ type: "text", text: "hi" }] },
+          { role: "user", content: "режим план для рефакторинга" },
+        ],
+      }),
+      "plan",
+    );
+  });
+
+  it("builds ask and plan mode args", () => {
+    assert.deepEqual(buildCursorArgs("auto", "ask"), [
+      "-p",
+      "--model",
+      "auto",
+      "--trust",
+      "--output-format",
+      "stream-json",
+      "--stream-partial-output",
+      "--mode",
+      "ask",
+    ]);
+    assert.deepEqual(buildCursorArgs("auto", "plan"), [
+      "-p",
+      "--model",
+      "auto",
+      "--trust",
+      "--output-format",
+      "stream-json",
+      "--stream-partial-output",
+      "--mode",
+      "plan",
+    ]);
+  });
+
+  it("parses cursor stream-json lines and tool progress", () => {
+    const started = parseCursorStreamLine(
+      '{"type":"tool_call","subtype":"started","tool_call":{"shellToolCall":{"args":{"command":"rtk ls","description":"list"}}}}',
+    );
+    assert.ok(started);
+    assert.match(formatCursorToolStarted(started), /rtk ls/);
+
+    const state = createCursorStreamAccumulator();
+    const deltas = [];
+    processCursorStreamEvent(
+      { type: "assistant", message: { role: "assistant", content: [{ type: "text", text: "Hi" }] } },
+      state,
+      { onTextDelta: (delta) => deltas.push(delta) },
+    );
+    assert.deepEqual(deltas, ["Hi"]);
+    processCursorStreamEvent({ type: "result", result: "Hi" }, state, {});
+    assert.equal(state.finalResult, "Hi");
+  });
+
+  it("keeps overlapping deltas without repeating an assistant snapshot", () => {
+    const state = createCursorStreamAccumulator();
+    const deltas = [];
+    const push = (event) =>
+      processCursorStreamEvent(event, state, { onTextDelta: (delta) => deltas.push(delta) });
+
+    push({
+      type: "assistant",
+      message: { role: "assistant", content: [{ type: "text", text: "Step 1.\n" }] },
+    });
+    push({
+      type: "assistant",
+      message: { role: "assistant", content: [{ type: "text", text: "\n" }] },
+    });
+    push({
+      type: "assistant",
+      model_call_id: "call-1",
+      message: { role: "assistant", content: [{ type: "text", text: "Step 1.\n\n" }] },
+    });
+    push({
+      type: "assistant",
+      message: { role: "assistant", content: [{ type: "text", text: "Step 2. go " }] },
+    });
+    push({
+      type: "assistant",
+      message: { role: "assistant", content: [{ type: "text", text: "go " }] },
+    });
+
+    assert.equal(deltas.join(""), "Step 1.\n\nStep 2. go go ");
+    assert.equal(state.assistant, "Step 1.\n\nStep 2. go go ");
+  });
+
+  it("streams tool previews live and saves only the final result", async (t) => {
+    const fixture = readFileSync(new URL("./fixtures/cursor-stream.jsonl", import.meta.url), "utf8");
+    const dir = mkdtempSync(join(tmpdir(), "cursor-pi-test-"));
+    const cli = join(dir, "cursor-agent");
+    const previous = process.env.CURSOR_PI_BIN;
+    t.after(() => {
+      if (previous === undefined) delete process.env.CURSOR_PI_BIN;
+      else process.env.CURSOR_PI_BIN = previous;
+      rmSync(dir, { recursive: true, force: true });
+    });
+    writeFileSync(cli, `#!/usr/bin/env node
+process.stdin.resume();
+process.stdin.on("end", () => process.stdout.write(${JSON.stringify(fixture)}));
+`, { mode: 0o755 });
+    process.env.CURSOR_PI_BIN = cli;
+
+    let streamSimple;
+    cursorPiExtension({
+      registerProvider(_id, provider) { streamSimple = provider.streamSimple; },
+      on() {},
+      registerCommand() {},
+    });
+    const stream = streamSimple(
+      { id: "auto", api: "cursor-cli-runner", provider: PROVIDER_ID },
+      { messages: [{ role: "user", content: "List the files." }] },
+    );
+    const deltas = [];
+    let message;
+    for await (const event of stream) {
+      if (event.type === "text_delta") deltas.push(event.delta);
+      if (event.type === "done") message = event.message;
+    }
+    assert.match(deltas.join(""), /Step 1\.\n\n/);
+    assert.match(deltas.join(""), /tool-preview\.txt/);
+    assert.deepEqual(message?.content.filter((part) => part.type === "text"), [
+      { type: "text", text: "Step 1.\n\nStep 2. Done." },
+    ]);
+    assert.doesNotMatch(buildPrompt({ messages: [message] }), /tool-preview\.txt/);
   });
 
   it("parses `cursor-agent models` output", () => {
@@ -157,7 +334,7 @@ describe("cursor-pi helpers", () => {
       messages: [],
     });
     assert.match(prompt, /Pi\/Cursor CLI bridge instructions/);
-    assert.match(prompt, /--mode ask/);
+    assert.match(prompt, /cursor-agent -p/);
     assert.match(prompt, /Be terse\./);
     assert.match(prompt, /"name": "read"/);
     assert.match(prompt, /\(no prior messages\)/);

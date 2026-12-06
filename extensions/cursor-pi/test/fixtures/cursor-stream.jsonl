@@ -1,0 +1,10 @@
+{"type":"thinking","subtype":"delta","text":"Looking up the files."}
+{"type":"thinking","subtype":"completed"}
+{"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":"Step 1.\n"}]}}
+{"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":"\n"}]}}
+{"type":"assistant","model_call_id":"call-1","message":{"role":"assistant","content":[{"type":"text","text":"Step 1.\n\n"}]}}
+{"type":"tool_call","subtype":"started","call_id":"tool-1","tool_call":{"shellToolCall":{"args":{"command":"ls","description":"List workspace files"}}}}
+{"type":"tool_call","subtype":"completed","call_id":"tool-1","tool_call":{"shellToolCall":{"result":{"success":{"stdout":"tool-preview.txt\n","exitCode":0}}}}}
+{"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":"Step 2. "}]}}
+{"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":"Working draft."}]}}
+{"type":"result","subtype":"success","is_error":false,"result":"Step 1.\n\nStep 2. Done."}
