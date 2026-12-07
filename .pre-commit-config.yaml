@@ -1,0 +1,45 @@
+# Install: pre-commit install  (installs pre-commit and pre-push hooks)
+default_install_hook_types: [pre-commit, pre-push]
+default_stages: [pre-commit]
+
+repos:
+  - repo: https://github.com/pre-commit/pre-commit-hooks
+    rev: v6.0.0
+    hooks:
+      - id: trailing-whitespace
+        args: [--markdown-linebreak-ext=md]
+      - id: end-of-file-fixer
+      - id: check-yaml
+      - id: check-json
+      - id: check-merge-conflict
+      - id: check-added-large-files
+        args: [--maxkb=1024]
+      - id: detect-private-key
+
+  - repo: https://github.com/shellcheck-py/shellcheck-py
+    rev: v0.11.0.1-1
+    hooks:
+      - id: shellcheck
+        args: [--severity=warning]
+
+  - repo: local
+    hooks:
+      - id: check-packaging
+        name: check packaging (pi.extensions entries are shipped)
+        entry: node scripts/check-packaging.mjs
+        language: system
+        files: ^extensions/[^/]+/package\.json$|^scripts/check-packaging\.mjs$
+        pass_filenames: false
+
+      - id: extension-typecheck
+        name: typecheck changed extensions (tsc --noEmit)
+        entry: scripts/check-extensions.sh typecheck
+        language: system
+        files: ^extensions/[^/]+/(src/.*\.ts|tsconfig\.json|package\.json)$
+
+      - id: extension-test
+        name: test changed extensions
+        entry: scripts/check-extensions.sh test
+        language: system
+        files: ^extensions/
+        stages: [pre-push]

@@ -121,4 +121,3 @@ describe("prompts", () => {
 		assert.ok(guidance.length < 700, `guidance grew to ${guidance.length} chars`);
 	});
 });
-
