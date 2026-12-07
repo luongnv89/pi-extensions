@@ -27,6 +27,12 @@ opencode --version
 opencode models
 ```
 
+If those commands work in your shell but the extension reports that OpenCode
+is missing, set `OPENCODE_PI_BIN` to the real executable (see Configuration).
+The extension spawns the binary directly, without a shell, so on Windows it
+expands the `.cmd` shim an npm install leaves on `PATH` itself; a `.ps1` shim
+is never run, and a custom install that is not on `PATH` is never found.
+
 No OpenCode login is required for the bundled free OpenCode models.
 
 When the extension loads it registers the models from the last discovery
@@ -106,10 +112,21 @@ This queries OpenCode for model metadata (`opencode api GET /api/model` on OpenC
 
 | Environment variable | Description                                                                                         |
 | -------------------- | --------------------------------------------------------------------------------------------------- |
-| `OPENCODE_PI_BIN`    | Override the OpenCode executable path. Defaults to `opencode`.                                      |
+| `OPENCODE_PI_BIN`    | Override the OpenCode executable path. When unset or empty, the bridge searches `PATH` the way a shell does: on Windows it tries each `PATHEXT` extension and follows a `.cmd` shim to what that shim runs, so a normal npm install works without this variable. Set it when the CLI lives outside `PATH`. A value that points at a `.cmd` or `.bat` shim is expanded the same way, because `spawn()` cannot run a batch file directly; a shim that launches a JavaScript entrypoint is run as `node <entrypoint>`. |
 | `OPENCODE_PI_MODELS` | Comma- or space-separated model list to register. Values without `/` are prefixed with `opencode/`. Registers immediately with conservative fallback metadata (skipping discovery so startup never pays a discovery timeout); run `/opencode-pi update` to enrich these models with real capabilities and cost from discovery. |
 | `OPENCODE_PI_STREAM` | Set to `0` to run OpenCode turns (v1 and v2) through `opencode run` instead of streaming them through `opencode serve`. |
 | `OPENCODE_PI_TOOL_RESCUES` | In-session correction retries when a model fires one of OpenCode's disabled native tools without executing it. Defaults to `2`; set to `0` to fail the turn immediately instead of retrying. |
+
+To find the real executable behind an npm-managed install:
+
+```powershell
+npm root -g   # then @opencode\cli\bin\opencode.exe under that root
+```
+
+On Windows, the file of the same name in the npm prefix's `bin` directory is
+only a `.cmd` shim. The bridge expands that shim, and also expands a
+`OPENCODE_PI_BIN` that points at one; pointing it at the `.exe` skips the
+expansion entirely.
 
 Example:
 
