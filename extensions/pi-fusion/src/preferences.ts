@@ -86,11 +86,6 @@ export async function savePreferencesPatch(patch: FusionConfigPatch, agentDir: s
 	return saveValidatedPreferences(patch, agentDir);
 }
 
-/** Validate and persist supplied logical settings without any aggregate snapshot. */
-export async function savePreferences(config: FusionConfigPatch, agentDir: string = getAgentDir()): Promise<boolean> {
-	return saveValidatedPreferences(config, agentDir);
-}
-
 type PreferenceWrite = { fileName: string; payload: Record<string, unknown> };
 
 async function saveValidatedPreferences(input: unknown, agentDir: string): Promise<boolean> {
