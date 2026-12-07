@@ -11,15 +11,12 @@ import {
   type AssistantMessage,
   type AssistantMessageEventStream,
   type Context,
-  type Message,
   type Model,
   type SimpleStreamOptions,
-  type Tool,
 } from "@earendil-works/pi-ai";
 
 const PROVIDER_ID = "agy";
 const API_ID = "agy-runner";
-const AGENT_ID = "pi-model";
 const DEFAULT_CONTEXT_WINDOW = 1_048_576;
 const DEFAULT_MAX_TOKENS = 8_192;
 const STDERR_LIMIT = 20_000;
