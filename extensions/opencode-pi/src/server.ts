@@ -66,14 +66,19 @@ export function redactSecret(text: string, secret: string): string {
   return text.split(secret).join("***");
 }
 
+/** `opencode serve` API generation: v1 routes, or the v2 `/api/*` routes. */
+export type CliDialect = "v1" | "v2";
+
 export type OpenCodeServer = {
   bin: string;
+  dialect: CliDialect;
   url: string;
   authorization: string;
   child: ChildProcess;
 };
 
-export type ServerEvent = { type: string; properties?: any };
+/** v1 events carry `properties`, v2 events carry `data`. */
+export type ServerEvent = { type: string; properties?: any; data?: any };
 
 let server: Promise<OpenCodeServer> | undefined;
 let running: OpenCodeServer | undefined;
@@ -84,6 +89,7 @@ export function launch(
   bin: string,
   env: NodeJS.ProcessEnv,
   spawnChild: typeof spawn = spawn,
+  dialect: CliDialect = "v1",
 ): Promise<OpenCodeServer> {
   const password = randomBytes(24).toString("hex");
   const child = spawnChild(process.execPath, ["-e", WATCHDOG], {
@@ -92,9 +98,12 @@ export function launch(
       ...env,
       // Lets a compiled Bun host run the watchdog script as plain bun.
       BUN_BE_BUN: "1",
-      OPENCODE_PI_SERVE_ARGV: JSON.stringify([
-        bin, "serve", "--pure", "--hostname", "127.0.0.1", "--port", "0",
-      ]),
+      // OpenCode v2 rejects `--pure` ("Unrecognized flag").
+      OPENCODE_PI_SERVE_ARGV: JSON.stringify(
+        dialect === "v2"
+          ? [bin, "serve", "--hostname", "127.0.0.1", "--port", "0"]
+          : [bin, "serve", "--pure", "--hostname", "127.0.0.1", "--port", "0"],
+      ),
       OPENCODE_SERVER_USERNAME: "opencode",
       OPENCODE_SERVER_PASSWORD: password,
     },
@@ -133,6 +142,7 @@ export function launch(
       child.on("exit", () => forget(instance));
       const instance: OpenCodeServer = {
         bin,
+        dialect,
         url,
         authorization: `Basic ${Buffer.from(`opencode:${password}`).toString("base64")}`,
         child,
@@ -159,13 +169,22 @@ function forget(instance: OpenCodeServer): void {
   server = undefined;
 }
 
-async function ensureServer(bin: string, env: NodeJS.ProcessEnv): Promise<OpenCodeServer> {
+async function ensureServer(
+  bin: string,
+  env: NodeJS.ProcessEnv,
+  dialect: CliDialect,
+): Promise<OpenCodeServer> {
   const current = await server?.catch(() => undefined);
-  if (current && current.bin === bin && current.child.exitCode === null) {
+  if (
+    current &&
+    current.bin === bin &&
+    current.dialect === dialect &&
+    current.child.exitCode === null
+  ) {
     return current;
   }
   if (current) stopOpenCodeServer();
-  const started = launch(bin, env);
+  const started = launch(bin, env, spawn, dialect);
   server = started;
   try {
     running = await started;
@@ -184,12 +203,13 @@ export async function withOpenCodeServer<T>(
   bin: string,
   env: NodeJS.ProcessEnv,
   use: (server: OpenCodeServer) => Promise<T>,
+  dialect: CliDialect = "v1",
 ): Promise<T> {
   activeUses += 1;
   if (idleTimer) clearTimeout(idleTimer);
   idleTimer = undefined;
   try {
-    return await use(await ensureServer(bin, env));
+    return await use(await ensureServer(bin, env, dialect));
   } finally {
     activeUses -= 1;
     if (activeUses === 0) {
@@ -221,18 +241,40 @@ export async function serverRequest(
   body?: unknown,
   signal?: AbortSignal,
 ): Promise<any> {
-  const response = await fetch(
-    `${server.url}${path}?directory=${encodeURIComponent(directory)}`,
-    {
-      method,
-      headers: {
-        authorization: server.authorization,
-        ...(body === undefined ? {} : { "content-type": "application/json" }),
-      },
-      body: body === undefined ? undefined : JSON.stringify(body),
-      signal,
+  return send(server, method, path, `${path}?directory=${encodeURIComponent(directory)}`, body, signal);
+}
+
+/**
+ * Send one request to an OpenCode v2 server. v2 routes take the project
+ * directory in the body or as `location[directory]`, not `?directory=`.
+ */
+export async function v2Request(
+  server: OpenCodeServer,
+  method: string,
+  path: string,
+  body?: unknown,
+  signal?: AbortSignal,
+): Promise<any> {
+  return send(server, method, path.split("?")[0]!, path, body, signal);
+}
+
+async function send(
+  server: OpenCodeServer,
+  method: string,
+  path: string,
+  target: string,
+  body: unknown,
+  signal: AbortSignal | undefined,
+): Promise<any> {
+  const response = await fetch(`${server.url}${target}`, {
+    method,
+    headers: {
+      authorization: server.authorization,
+      ...(body === undefined ? {} : { "content-type": "application/json" }),
     },
-  );
+    body: body === undefined ? undefined : JSON.stringify(body),
+    signal,
+  });
   const text = await response.text();
   if (!response.ok) {
     throw new Error(`OpenCode ${method} ${path} failed with ${response.status}: ${text.slice(0, 500)}`);
@@ -245,6 +287,23 @@ export async function serverRequest(
   }
 }
 
+/** The `location[directory]` query a v2 route uses to address a project. */
+export function v2LocationQuery(directory: string): string {
+  return `location%5Bdirectory%5D=${encodeURIComponent(directory)}`;
+}
+
+/**
+ * Subscribe to an OpenCode v2 server's event stream. The stream is global to
+ * the server, so callers filter by `data.sessionID`. Resolves once the server
+ * has confirmed the subscription.
+ */
+export async function subscribeV2Events(
+  server: OpenCodeServer,
+  signal: AbortSignal,
+): Promise<AsyncGenerator<ServerEvent>> {
+  return subscribe(server, "/api/event", signal);
+}
+
 /**
  * Subscribe to the directory's event stream. Resolves once the server has
  * confirmed the subscription, so no event published after that is missed.
@@ -254,8 +313,16 @@ export async function subscribeEvents(
   directory: string,
   signal: AbortSignal,
 ): Promise<AsyncGenerator<ServerEvent>> {
+  return subscribe(server, `/event?directory=${encodeURIComponent(directory)}`, signal);
+}
+
+async function subscribe(
+  server: OpenCodeServer,
+  target: string,
+  signal: AbortSignal,
+): Promise<AsyncGenerator<ServerEvent>> {
   const response = await fetch(
-    `${server.url}/event?directory=${encodeURIComponent(directory)}`,
+    `${server.url}${target}`,
     { headers: { authorization: server.authorization, accept: "text/event-stream" }, signal },
   );
   if (!response.ok || !response.body) {
