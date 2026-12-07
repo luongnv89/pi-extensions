@@ -9,7 +9,6 @@ import {
   type Context,
   type Message,
   type Model,
-  type ModelThinkingLevel,
   type SimpleStreamOptions,
   type TextContent,
   type Tool,

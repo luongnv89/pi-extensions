@@ -6,7 +6,7 @@
  * labels testable without a terminal, the same way `indicator.ts` is.
  */
 
-import { formatModelSpec, type FusionConfig, type FusionStats, type ModelSpec, toolsForMode } from "./config.js";
+import { formatModelSpec, type FusionConfig, type FusionStats, toolsForMode } from "./config.js";
 import { formatUsd } from "./metrics.js";
 
 export type MenuRow<TKey extends string = string> = { key: TKey; label: string };
@@ -99,10 +99,6 @@ export function formatPrice(model: ModelLike): string {
 export function rowForLabel<TKey extends string>(rows: MenuRow<TKey>[], label: string | undefined): MenuRow<TKey> | undefined {
 	if (label === undefined) return undefined;
 	return rows.find((row) => row.label === label);
-}
-
-export function summariseSelection(slot: string, spec: ModelSpec | undefined): string {
-	return spec ? `${slot} set to ${formatModelSpec(spec)}` : `${slot} cleared`;
 }
 
 function inputPrice(model: ModelLike): number | undefined {

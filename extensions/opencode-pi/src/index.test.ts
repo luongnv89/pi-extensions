@@ -2715,6 +2715,10 @@ test("bare opencode-pi uses a cancellable read-only panel without discovery or C
     assert.match(configPanelText, /OPENCODE_PI_MODELS: set/);
     for (const secret of secretValues) assert.equal(configPanelText.includes(secret), false);
   } finally {
+    // The background startup check reads OPENCODE_PI_BIN and OPENCODE_PI_MODELS
+    // when it runs; let it finish before they are restored, or its model
+    // discovery lands in a later test's fake binary.
+    await whenStartupChecked();
     clearApiProviders();
     restoreEnv("OPENCODE_PI_BIN", previousBin);
     restoreEnv("OPENCODE_PI_MODELS", previousModels);
@@ -2919,6 +2923,10 @@ test("opencode-pi keeps informational rows in detail and supports Back, another 
     assert.ok(escapedSelections[1]!.options.includes("Back"));
     assert.ok(escapedSelections[1]!.options.includes("Close"));
   } finally {
+    // The background startup check reads OPENCODE_PI_BIN and OPENCODE_PI_MODELS
+    // when it runs; let it finish before they are restored, or its model
+    // discovery lands in a later test's fake binary.
+    await whenStartupChecked();
     clearApiProviders();
     restoreEnv("OPENCODE_PI_MODELS", previousModels);
   }

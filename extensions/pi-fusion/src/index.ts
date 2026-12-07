@@ -33,7 +33,7 @@ import {
 	type ModelOrder,
 	rowForLabel,
 } from "./config-ui.js";
-import { type IdleState, showIdle, showRunning, shortModelName } from "./indicator.js";
+import { type IdleState, showIdle, showRunning } from "./indicator.js";
 import { decideRoute, type RouteDecision } from "./router.js";
 import {
 	aggregateSessionEntryUsage,

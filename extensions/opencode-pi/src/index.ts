@@ -827,6 +827,22 @@ function setEstimatedUsage(
   calculateCost(model, output.usage);
 }
 
+/** Record a finished step's token counts on the output and price them. */
+function setStepUsage(model: Model<Api>, output: AssistantMessage, tokens: any) {
+  output.usage.input = Number(tokens.input ?? 0);
+  output.usage.output = Number(tokens.output ?? 0) + Number(tokens.reasoning ?? 0);
+  output.usage.cacheRead = Number(tokens.cache?.read ?? 0);
+  output.usage.cacheWrite = Number(tokens.cache?.write ?? 0);
+  output.usage.totalTokens = Number(
+    tokens.total ??
+      output.usage.input +
+        output.usage.output +
+        output.usage.cacheRead +
+        output.usage.cacheWrite,
+  );
+  calculateCost(model, output.usage);
+}
+
 /**
  * A content block of a Pi message, described loosely so Pi 0.x messages,
  * Pi 1.x messages, and malformed provider payloads all fit the same shape.
@@ -2028,20 +2044,7 @@ export async function runOpenCodeTurn(params: {
         state.finishReason = "length";
       }
       if (!event.part?.tokens) return;
-      const tokens = event.part.tokens;
-      output.usage.input = Number(tokens.input ?? 0);
-      output.usage.output =
-        Number(tokens.output ?? 0) + Number(tokens.reasoning ?? 0);
-      output.usage.cacheRead = Number(tokens.cache?.read ?? 0);
-      output.usage.cacheWrite = Number(tokens.cache?.write ?? 0);
-      output.usage.totalTokens = Number(
-        tokens.total ??
-          output.usage.input +
-            output.usage.output +
-            output.usage.cacheRead +
-            output.usage.cacheWrite,
-      );
-      calculateCost(model, output.usage);
+      setStepUsage(model, output, event.part.tokens);
       return;
     }
 
@@ -2202,20 +2205,8 @@ export async function runOpenCodeServerTurn(params: {
         if (/length|max.?tokens/i.test(String(part.reason ?? ""))) {
           state.finishReason = "length";
         }
-        const tokens = part.tokens;
-        if (!tokens) return false;
-        output.usage.input = Number(tokens.input ?? 0);
-        output.usage.output = Number(tokens.output ?? 0) + Number(tokens.reasoning ?? 0);
-        output.usage.cacheRead = Number(tokens.cache?.read ?? 0);
-        output.usage.cacheWrite = Number(tokens.cache?.write ?? 0);
-        output.usage.totalTokens = Number(
-          tokens.total ??
-            output.usage.input +
-              output.usage.output +
-              output.usage.cacheRead +
-              output.usage.cacheWrite,
-        );
-        calculateCost(model, output.usage);
+        if (!part.tokens) return false;
+        setStepUsage(model, output, part.tokens);
         return false;
       }
       if (part.type === "tool" && (part.state?.status === "completed" || part.state?.status === "error")) {

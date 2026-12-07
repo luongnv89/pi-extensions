@@ -8,7 +8,6 @@ import {
 	aggregateSessionCostFromContext,
 	createEmptySessionCostState,
 	formatCostSection,
-	type SessionCostState,
 } from "./cost.js";
 import {
 	createCpuSampler,
