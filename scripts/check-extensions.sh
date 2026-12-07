@@ -32,7 +32,8 @@ for dir in $dirs; do
     test)
       if node -e "process.exit(require('./$dir/package.json').scripts?.test ? 0 : 1)"; then
         echo "test $dir"
-        (cd "$dir" && npm test --silent) || status=1
+        # Some test scripts import dist/ without building it first.
+        (cd "$dir" && npm run build --if-present --silent && npm test --silent) || status=1
       elif ls "$dir"/test/*.test.mjs >/dev/null 2>&1; then
         echo "test $dir"
         (cd "$dir" && node --test test/*.test.mjs) || status=1

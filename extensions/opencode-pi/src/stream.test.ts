@@ -816,7 +816,15 @@ require("node:http").createServer(() => undefined).listen(0, "127.0.0.1", functi
 
       t.mock.timers.reset();
       if (server.child.exitCode === null && server.child.signalCode === null) {
-        await new Promise((resolve) => server.child.once("exit", resolve));
+        // The server child is unref()'d, so hold a ref'd timer until it exits;
+        // otherwise the event loop can drain first and cancel this test.
+        await new Promise<void>((resolve) => {
+          const keepAlive = setInterval(() => undefined, 1_000);
+          server.child.once("exit", () => {
+            clearInterval(keepAlive);
+            resolve();
+          });
+        });
       }
     },
   );
