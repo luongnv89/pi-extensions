@@ -205,7 +205,7 @@ async function withFakeOpenCode<T>(
   } finally {
     stopOpenCodeServer();
     restoreEnv("OPENCODE_PI_BIN", previousBin);
-    rmSync(dir, { recursive: true, force: true });
+    rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
   }
 }
 
@@ -227,7 +227,10 @@ function textDeltas(events: AssistantMessageEvent[]): string[] {
 
 function withCapture<T>(run: (capturePath: string) => Promise<T>): Promise<T> {
   const dir = mkdtempSync(join(tmpdir(), "opencode-pi-capture-"));
-  return run(join(dir, "requests.jsonl")).finally(() => rmSync(dir, { recursive: true, force: true }));
+  // The stopped fake server can still be writing here; retry ENOTEMPTY/EBUSY.
+  return run(join(dir, "requests.jsonl")).finally(() =>
+    rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }),
+  );
 }
 
 /** Push `text` through a fresh filter in the given chunks; returns what it showed. */
