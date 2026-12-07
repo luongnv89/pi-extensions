@@ -672,20 +672,52 @@ for (const event of ${JSON.stringify(events)}) process.stdout.write(JSON.stringi
   assert.deepEqual(message.content, [{ type: "text", text: "from run" }]);
 });
 
-test("streamOpenCode keeps OpenCode v2 turns on opencode run", async () => {
-  const message = await withFakeOpenCode(
-    `if (process.argv[2] === "serve") process.exit(9);
+/** A fake OpenCode v2 CLI whose `serve` leaves `marker` and exits 9. */
+function v2RunOnly(marker: string): string {
+  return `if (process.argv[2] === "serve") { require("node:fs").writeFileSync(${JSON.stringify(marker)}, ""); process.exit(9); }
 if (process.argv[2] === "session") process.exit(0);
 process.stdin.resume();
 process.stdin.on("end", () => {
   process.stdout.write(JSON.stringify({ type: "text", sessionID: "ses-v2", part: { text: process.argv.includes("--standalone") ? "standalone" : "other" } }) + "\\n");
-});`,
-    () => streamOpenCode(fakeModel(), fakeContext()).result(),
-    "opencode v2.1.0",
-  );
-  assert.equal(message.stopReason, "stop");
-  assert.deepEqual(message.content, [{ type: "text", text: "standalone" }]);
-  assert.equal(runningOpenCodeServer(), undefined);
+});`;
+}
+
+test("streamOpenCode falls back to opencode run when the OpenCode v2 server cannot start", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "opencode-pi-serve-"));
+  const marker = join(dir, "serve-started");
+  try {
+    const message = await withFakeOpenCode(
+      v2RunOnly(marker),
+      () => streamOpenCode(fakeModel(), fakeContext()).result(),
+      "opencode v2.1.0",
+    );
+    assert.equal(message.stopReason, "stop");
+    assert.deepEqual(message.content, [{ type: "text", text: "standalone" }]);
+    assert.ok(existsSync(marker), "the v2 turn tried the server first");
+    assert.equal(runningOpenCodeServer(), undefined);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("streamOpenCode keeps OpenCode v2 turns on opencode run when OPENCODE_PI_STREAM is off", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "opencode-pi-serve-"));
+  const marker = join(dir, "serve-started");
+  const previous = process.env.OPENCODE_PI_STREAM;
+  process.env.OPENCODE_PI_STREAM = "0";
+  try {
+    const message = await withFakeOpenCode(
+      v2RunOnly(marker),
+      () => streamOpenCode(fakeModel(), fakeContext()).result(),
+      "opencode v2.1.0",
+    );
+    assert.equal(message.stopReason, "stop");
+    assert.deepEqual(message.content, [{ type: "text", text: "standalone" }]);
+    assert.equal(existsSync(marker), false, "opencode serve was started");
+  } finally {
+    restoreEnv("OPENCODE_PI_STREAM", previous);
+    rmSync(dir, { recursive: true, force: true });
+  }
 });
 
 test("parseEvents keeps CRLF event separators split across chunks", async () => {
