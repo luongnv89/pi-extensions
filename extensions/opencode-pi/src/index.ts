@@ -385,10 +385,14 @@ function shimCommand(
   );
   for (const [index, program] of tokens.entries()) {
     if (/^(?:.*[\\/])?node(?:\.exe)?$/i.test(program)) {
+      // The entrypoint is named by its position, not by its extension:
+      // `opencode-ai` up to 1.15.0 ships `bin/opencode`, an extensionless file
+      // with a node shebang, so an extension test would miss every install
+      // published before 1.15.1. Only `-` marks a switch.
       const script = tokens
         .slice(index + 1)
-        .find((token) => /\.(?:js|cjs|mjs)$/i.test(token));
-      if (!script || !exists(script)) return undefined;
+        .find((token) => !token.startsWith("-") && exists(token));
+      if (!script) return undefined;
       const sibling = join(shimDir, "node.exe");
       const node = /\.exe$/i.test(program) && exists(program)
         ? program

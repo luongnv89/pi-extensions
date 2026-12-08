@@ -3512,8 +3512,47 @@ test("resolveOpencodeCommand keeps a bare node when no interpreter file exists",
   }
 });
 
-// `node_modules\.bin\..\terser\bin\cli.js` would otherwise reach the status
-// line, the suggested test command and the model-cache key with `..` in it.
+test("resolveOpencodeCommand accepts an extensionless node script", () => {
+  const prefix = mkdtempSync(join(tmpdir(), "opencode-pi-extensionless-"));
+  const shim = join(prefix, "opencode.cmd");
+  const nodeExe = join(prefix, "node.exe");
+  const script = join(prefix, "opencode");
+  try {
+    writeFileSync(script, "#!/usr/bin/env node\n");
+    writeFileSync(nodeExe, "");
+    // The shape cmd-shim generates for an extensionless bin target: the program
+    // lives in the last `&` segment, behind `%_prog%`.
+    writeFileSync(
+      shim,
+      [
+        "@ECHO off",
+        "GOTO start",
+        ":find_dp0",
+        "SET dp0=%~dp0",
+        "EXIT /b",
+        ":start",
+        "SETLOCAL",
+        "CALL :find_dp0",
+        'IF EXIST "%dp0%\\node.exe" (',
+        '  SET "_prog=%dp0%\\node.exe"',
+        ") ELSE (",
+        '  SET "_prog=node"',
+        "  SET PATHEXT=%PATHEXT:;.JS;=;%",
+        ")",
+        'endLocal & goto #_undefined_# 2>NUL || title %COMSPEC% & "%_prog%"  "%dp0%\\opencode" %*',
+        "",
+      ].join("\r\n"),
+    );
+
+    assert.deepEqual(resolveOpencodeCommand({ PATH: prefix, PATHEXT: ".cmd" }, "win32"), {
+      command: nodeExe,
+      args: [script],
+    });
+  } finally {
+    rmSync(prefix, { recursive: true, force: true });
+  }
+});
+
 test("resolveOpencodeBinary keeps a node shim's script in the identity", () => {
   const prefix = mkdtempSync(join(tmpdir(), "opencode-pi-identity-"));
   const shim = join(prefix, "opencode.cmd");
