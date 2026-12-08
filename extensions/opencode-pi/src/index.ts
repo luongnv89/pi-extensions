@@ -1,8 +1,8 @@
 import { spawn } from "node:child_process";
-import { existsSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
 import { mkdir, mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { basename, dirname, join } from "node:path";
+import { basename, dirname, join, sep } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { pathToFileURL } from "node:url";
 import { getAgentDir, type ExtensionAPI } from "@earendil-works/pi-coding-agent";
@@ -265,8 +265,155 @@ async function writeModelCache(models: OpenCodeModelInfo[]): Promise<void> {
   await writeFile(path, JSON.stringify({ bin: opencodeBin(), models }), "utf8");
 }
 
+export type OpenCodeCommand = { command: string; args: string[] };
+
+/**
+ * Resolve how to launch the OpenCode CLI the way a shell would.
+ *
+ * The result is a command plus the arguments that must precede the user's own:
+ * a native executable needs none, while an npm/pnpm shim that launches a
+ * JavaScript entrypoint needs `node <cli.js>` in front of them, because
+ * `spawn()` cannot run a batch file and does not interpret one.
+ *
+ * `OPENCODE_PI_BIN` wins whenever it holds a value, and a value pointing at a
+ * `.cmd`/`.bat` shim is expanded for the same reason the `PATH` lookup below
+ * expands one. Off Windows the bare command is used, because a POSIX `PATH`
+ * lookup already works. On Windows the command is looked up in `PATH` with each
+ * `PATHEXT` extension, and a `.cmd` shim is followed to the executable it calls:
+ * putting these arguments through a shell would add quoting and injection
+ * surface for values such as the server password.
+ */
+export function resolveOpencodeCommand(
+  env: NodeJS.ProcessEnv = process.env,
+  platform: NodeJS.Platform = process.platform,
+  exists: (path: string) => boolean = existsSync,
+): OpenCodeCommand {
+  const configured = env.OPENCODE_PI_BIN?.trim();
+  if (configured) {
+    if (platform === "win32" && /\.(cmd|bat)$/i.test(configured)) {
+      return shimCommand(configured, exists) ?? { command: configured, args: [] };
+    }
+    return { command: configured, args: [] };
+  }
+  if (platform !== "win32") return { command: "opencode", args: [] };
+  const pathValue = env.PATH ?? env.Path ?? "";
+  const extensions = (env.PATHEXT?.trim() || ".COM;.EXE;.BAT;.CMD")
+    .split(";")
+    .map((extension) => extension.trim())
+    .filter(Boolean);
+  for (const entry of pathValue.split(";")) {
+    const directory = entry.trim().replace(/^"(.*)"$/, "$1");
+    if (!directory) continue;
+    for (const extension of extensions) {
+      const candidate = join(directory, `opencode${extension}`);
+      if (!exists(candidate)) continue;
+      // Only a native image runs on its own. PATHEXT can list .PS1, .JS and
+      // .VBS, and handing one of those to spawn() fails exactly like the raw
+      // shim did, so keep looking instead of returning it.
+      if (/\.(exe|com)$/i.test(candidate)) return { command: candidate, args: [] };
+      if (!/\.(cmd|bat)$/i.test(candidate)) continue;
+      const viaShim = shimCommand(candidate, exists);
+      if (viaShim) return viaShim;
+    }
+  }
+  return { command: "opencode", args: [] };
+}
+
+/**
+ * The command with its fixed arguments, for logs, cache keys and messages.
+ *
+ * A `node <script>` shim resolves to the interpreter plus the entrypoint, so
+ * the arguments are part of the identity: two installs that share `node` would
+ * otherwise share one model cache, and `status` would report the interpreter
+ * instead of the CLI.
+ */
+export function resolveOpencodeBinary(
+  env: NodeJS.ProcessEnv = process.env,
+  platform: NodeJS.Platform = process.platform,
+  exists: (path: string) => boolean = existsSync,
+): string {
+  const { command, args } = resolveOpencodeCommand(env, platform, exists);
+  return [command, ...args].join(" ");
+}
+
+/**
+ * Expand an npm-style `.cmd` shim into a command `spawn()` can run.
+ *
+ * Only the line carrying the invocation (`%*`) is read, so a helper such as
+ * `node.exe` mentioned in an `IF EXIST` guard can never be mistaken for the
+ * target. `SET "NAME=value"` assignments are substituted once, which covers
+ * both `cmd-shim` shapes: `"%dp0%\node_modules\...\cli.exe" %*` and
+ * `"%NODE_EXE%" "%CLI_JS%" %*` with `node` and a `.js` entrypoint.
+ * Returns `undefined` when the shim names nothing runnable, which leaves the
+ * earlier behaviour in place instead of guessing.
+ */
+function shimCommand(
+  shimPath: string,
+  exists: (path: string) => boolean,
+): OpenCodeCommand | undefined {
+  let text: string;
+  try {
+    text = readFileSync(shimPath, "utf8");
+  } catch {
+    return undefined;
+  }
+  const lines = text.split(/\r?\n/);
+  const variables = new Map<string, string>();
+  for (const line of lines) {
+    const assignment = /^\s*SET\s+"([^"]+)=([^"]*)"/i.exec(line);
+    if (assignment?.[1]) variables.set(assignment[1].toUpperCase(), assignment[2] ?? "");
+  }
+  const shimDir = dirname(shimPath);
+  const expand = (value: string): string => {
+    const withVariables = value.replace(/%([^%]+)%/g, (whole, name: string) =>
+      variables.get(name.toUpperCase()) ?? whole,
+    );
+    // The shim is a batch file, so it always writes Windows separators, but the
+    // resolved paths are handed to the host's `spawn()` and `existsSync()`: use
+    // the host separator so the result is addressable on the machine running Pi.
+    return withVariables.replace(/%~?dp0%?/gi, shimDir).replace(/\\/g, sep);
+  };
+  const invocation = [...lines].reverse().find((line) => line.includes("%*"));
+  if (!invocation) return undefined;
+  // `cmd-shim` writes the call as `endLocal & goto #_undefined_# 2>NUL ||
+  // title %COMSPEC% & set PATHEXT=... & "%_prog%" "%dp0%\..\cli.js" %*`, so
+  // the first token is `endLocal`, not the program. Scanning every token for a
+  // runnable one keeps a quoted path that contains `&` intact, which splitting
+  // the line on `&` would shred.
+  const tokens = [...expand(invocation).matchAll(/"([^"]+)"|(\S+)/g)].map(
+    (match) => match[1] ?? match[2] ?? "",
+  );
+  for (const [index, program] of tokens.entries()) {
+    if (/^(?:.*[\\/])?node(?:\.exe)?$/i.test(program)) {
+      // The entrypoint is named by its position, not by its extension:
+      // `opencode-ai` up to 1.15.0 ships `bin/opencode`, an extensionless file
+      // with a node shebang, so an extension test would miss every install
+      // published before 1.15.1. Only `-` marks a switch.
+      const script = tokens
+        .slice(index + 1)
+        .find((token) => !token.startsWith("-") && exists(token));
+      if (!script) return undefined;
+      const sibling = join(shimDir, "node.exe");
+      const node = /\.exe$/i.test(program) && exists(program)
+        ? program
+        : exists(sibling)
+          ? sibling
+          : "node";
+      return { command: node, args: [script] };
+    }
+    if (/\.(?:exe|com)$/i.test(program) && exists(program)) {
+      return { command: program, args: [] };
+    }
+  }
+  return undefined;
+}
+
+function opencodeCommand(): OpenCodeCommand {
+  return resolveOpencodeCommand();
+}
+
 function opencodeBin(): string {
-  return process.env.OPENCODE_PI_BIN?.trim() || "opencode";
+  return resolveOpencodeBinary();
 }
 
 /** OpenCode turns stream through `opencode serve` unless OPENCODE_PI_STREAM is off. */
@@ -593,7 +740,8 @@ function runCapture(
   timeoutMs = DISCOVERY_TIMEOUT_MS,
 ): Promise<{ stdout: string; stderr: string; code: number | null }> {
   return new Promise((resolve, reject) => {
-    const child = spawn(opencodeBin(), args, {
+    const launcher = opencodeCommand();
+    const child = spawn(launcher.command, [...launcher.args, ...args], {
       stdio: [input === undefined ? "ignore" : "pipe", "pipe", "pipe"],
       env: { ...process.env, OPENCODE_DISABLE_UPDATE_CHECK: "1" },
     });
@@ -1662,7 +1810,8 @@ export function resolveTurnTimeoutMs(timeoutMs: unknown): number {
 export function deleteOpenCodeSession(sessionId: string | undefined): void {
   if (!sessionId) return;
   try {
-    const child = spawn(opencodeBin(), ["session", "delete", sessionId], {
+    const launcher = opencodeCommand();
+    const child = spawn(launcher.command, [...launcher.args, "session", "delete", sessionId], {
       stdio: "ignore",
       env: { ...process.env, OPENCODE_DISABLE_UPDATE_CHECK: "1" },
       timeout: SESSION_DELETE_TIMEOUT_MS,
@@ -1992,7 +2141,8 @@ export async function runOpenCodeTurn(params: {
     timedOut: false,
   };
 
-  const child = spawn(opencodeBin(), args, {
+  const launcher = opencodeCommand();
+  const child = spawn(launcher.command, [...launcher.args, ...args], {
     stdio: ["pipe", "pipe", "pipe"],
     ...(cwd ? { cwd } : {}),
     env: {
@@ -2785,7 +2935,8 @@ export function streamOpenCode(
       // The timeout is unconditional: a turn is always bounded, even when
       // Pi supplies no timeoutMs (#73).
       const turnTimeoutMs = resolveTurnTimeoutMs(options?.timeoutMs);
-      const bin = opencodeBin();
+      const launcher = opencodeCommand();
+      const bin = launcher.command;
       let serverBaseBody:
         | {
             agent: string;
@@ -2824,7 +2975,7 @@ export function streamOpenCode(
         let serverStarted = false;
         try {
           turn = await withOpenCodeServer(
-            bin,
+            launcher,
             { ...process.env, OPENCODE_DISABLE_UPDATE_CHECK: "1" },
             (server) => {
               serverStarted = true;
@@ -2865,7 +3016,7 @@ export function streamOpenCode(
         let serverReached = false;
         try {
           turn = await withOpenCodeServer(
-            bin,
+            launcher,
             { ...process.env, OPENCODE_DISABLE_UPDATE_CHECK: "1" },
             (server) => {
               serverReached = true;
@@ -2978,7 +3129,7 @@ export function streamOpenCode(
           let retryServerStarted = false;
           try {
             turnResult = await withOpenCodeServer(
-              bin,
+              launcher,
               { ...process.env, OPENCODE_DISABLE_UPDATE_CHECK: "1" },
               (server) => {
                 retryServerStarted = true;
@@ -3016,7 +3167,7 @@ export function streamOpenCode(
           let retryServerReached = false;
           try {
             turnResult = await withOpenCodeServer(
-              bin,
+              launcher,
               { ...process.env, OPENCODE_DISABLE_UPDATE_CHECK: "1" },
               (server) => {
                 retryServerReached = true;
@@ -3284,10 +3435,14 @@ function providerModel(model: OpenCodeModelInfo) {
 }
 
 function statusLines(): string[] {
+  const binary = opencodeCommand();
+  // A bare name such as `node` is resolved through PATH, so existsSync cannot
+  // see it: only a command carrying a separator names a real file.
+  const onDisk = !/[\\/]/.test(binary.command) || existsSync(binary.command);
   const lines = [
     `Provider: ${PROVIDER_ID}`,
     `OpenCode binary: ${opencodeBin()}`,
-    `OpenCode installed: ${existsSync(opencodeBin()) || opencodeBin() === "opencode" ? "check PATH with /opencode-pi test" : "no"}`,
+    `OpenCode installed: ${onDisk ? "check PATH with /opencode-pi test" : "no"}`,
     `Registered models: ${registeredModels.length}`,
     `Last discovery: ${lastDiscoveryTime ? new Date(lastDiscoveryTime).toLocaleString() : "never"}`,
   ];
