@@ -1,6 +1,6 @@
 {
   "name": "agy-pi",
-  "version": "0.3.0",
+  "version": "0.4.0",
   "description": "Bridge agy CLI Gemini models into Pi via the agy CLI tool",
   "type": "module",
   "main": "./src/index.ts",

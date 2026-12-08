@@ -7,6 +7,8 @@ import {
   rmSync,
   writeFileSync,
 } from "node:fs";
+import childProcess, { type ChildProcess } from "node:child_process";
+import { syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
@@ -102,6 +104,8 @@ const permissionAsked = (id: string, callId: string) =>
   ev("permission.asked", { id, action: "read", resources: ["hello.txt"], save: ["*"], source: { type: "tool", messageID: MESSAGE_ID, id: callId } });
 const executionFailed = (message: string) =>
   ev("session.execution.failed", { error: { type: "unknown", message } });
+const executionInterrupted = (reason?: string) =>
+  ev("session.execution.interrupted", reason === undefined ? {} : { reason });
 const otherSession = (event: { type: string; data: Record<string, unknown> }) => ({
   ...event,
   data: { ...event.data, sessionID: "ses_daec6a746ffesQpgCyK0Z9QCmF" },
@@ -115,6 +119,8 @@ type FakeV2Config = {
   capturePath?: string;
   /** Returned by POST /api/session. */
   sessionId?: string;
+  /** Return POST /api/session 200 with no data.id. */
+  omitSessionId?: boolean;
   /** Events replayed after each prompt; `{ waitFor: path }` pauses until the file exists. */
   events?: unknown[];
   /** Events replayed for an in-session native-tool correction. */
@@ -127,10 +133,13 @@ type FakeV2Config = {
   connect?: boolean;
   /** 404 answers to GET /api/agent/pi-model before it loads. */
   agentMisses?: number;
-  /** Status for GET /api/agent/pi-model, POST /api/session or the prompt. */
+  /** Status for GET /api/agent/pi-model, POST /api/session, permission reply or the prompt. */
   agentStatus?: number;
   sessionStatus?: number;
+  permissionReplyStatus?: number;
   promptStatus?: number;
+  /** Status for an in-session native-tool correction prompt before acceptance. */
+  correctionPromptStatus?: number;
   /** JSON events printed by `opencode run`. */
   runEvents?: unknown[];
 };
@@ -195,12 +204,19 @@ http.createServer((req, res) => {
     }
     if (req.method === "POST" && url.pathname === "/api/session") {
       if (config.sessionStatus) return json(res, config.sessionStatus, { _tag: "RouteNotFound" });
-      return json(res, 200, { data: { id: config.sessionId || "ses_daec58c86ffeRbfmdW5HpJXtWc", agent: entry.body.agent, model: entry.body.model, location: entry.body.location } });
+      const data = { agent: entry.body.agent, model: entry.body.model, location: entry.body.location };
+      if (!config.omitSessionId) data.id = config.sessionId || "ses_daec58c86ffeRbfmdW5HpJXtWc";
+      return json(res, 200, { data });
     }
     const reply = url.pathname.match(/^\\/api\\/session\\/[^/]+\\/permission\\/([^/]+)\\/reply$/);
     if (reply) {
-      res.writeHead(204);
-      res.end();
+      const status = config.permissionReplyStatus ?? 204;
+      if (status === 204) {
+        res.writeHead(204);
+        res.end();
+      } else {
+        json(res, status, { _tag: "PermissionReplyError", message: "permission reply failed" });
+      }
       replies.get(reply[1])?.(entry.body);
       return;
     }
@@ -208,6 +224,10 @@ http.createServer((req, res) => {
     if (req.method === "DELETE" && url.pathname === "/api/debug/location") { res.writeHead(204); res.end(); return; }
     const prompt = url.pathname.match(/^\\/api\\/session\\/([^/]+)\\/prompt$/);
     if (!prompt) return json(res, 404, { _tag: "RouteNotFound" });
+    const isCorrection = /You invoked OpenCode's native/.test(String(entry.body?.text ?? ""));
+    if (isCorrection && config.correctionPromptStatus) {
+      return json(res, config.correctionPromptStatus, { _tag: "UnknownError", message: "rescue rejected" });
+    }
     if (config.promptStatus) return json(res, config.promptStatus, { _tag: "UnknownError", message: "rejected" });
     if (typeof entry.body?.text !== "string") return json(res, 400, { _tag: "InvalidRequestError", message: "Missing key\\n  at [\\"text\\"]", kind: "Payload" });
     const sessionID = prompt[1];
@@ -280,6 +300,44 @@ function restoreEnv(key: string, value: string | undefined): void {
   else process.env[key] = value;
 }
 
+/**
+ * Record every process the code under test spawns until the returned
+ * function is called, which restores spawn and waits for them to exit. The
+ * stopped fake server and a fire-and-forget `session delete` can otherwise
+ * still be writing into a temp dir the test is removing.
+ */
+function trackSpawns(): () => Promise<void> {
+  const original = childProcess.spawn;
+  const children: ChildProcess[] = [];
+  childProcess.spawn = ((...args: Parameters<typeof original>) => {
+    const child = original(...args);
+    children.push(child);
+    return child;
+  }) as typeof original;
+  // Rebinds the named `spawn` export that index.ts and server.ts import.
+  syncBuiltinESMExports();
+  return async () => {
+    childProcess.spawn = original;
+    syncBuiltinESMExports();
+    await Promise.all(children.map(exited));
+  };
+}
+
+/** Resolves once `child` has exited, or after a bound if it never does. */
+function exited(child: ChildProcess): Promise<void> {
+  if (child.exitCode !== null || child.signalCode !== null) return Promise.resolve();
+  return new Promise((resolve) => {
+    // A ref'd timer: the server child is unref()'d, so the loop could drain first.
+    const timer = setTimeout(done, 10_000);
+    function done() {
+      clearTimeout(timer);
+      resolve();
+    }
+    child.once("exit", done);
+    child.once("error", done);
+  });
+}
+
 async function withFakeOpenCode<T>(script: string, run: () => Promise<T>): Promise<T> {
   const dir = mkdtempSync(join(tmpdir(), "opencode-pi-fake-bin-"));
   const binPath = join(dir, "opencode-fake.js");
@@ -288,10 +346,12 @@ async function withFakeOpenCode<T>(script: string, run: () => Promise<T>): Promi
 
   const previousBin = process.env.OPENCODE_PI_BIN;
   process.env.OPENCODE_PI_BIN = binPath;
+  const settled = trackSpawns();
   try {
     return await run();
   } finally {
     stopOpenCodeServer();
+    await settled();
     restoreEnv("OPENCODE_PI_BIN", previousBin);
     rmSync(dir, { recursive: true, force: true });
   }
@@ -747,4 +807,180 @@ test("OpenCode v2 server turns match opencode run on marker replies and native t
     const server = await viaServer(serverEvents);
     assert.deepEqual(server, cli, name);
   }
+});
+
+test("streamOpenCode fails an OpenCode v2 turn on an unexpected execution.interrupted event", async () => {
+  const cases: [string | undefined, string][] = [
+    ["server shutdown", "OpenCode interrupted the turn (server shutdown)"],
+    [undefined, "OpenCode interrupted the turn (unknown reason)"],
+  ];
+  for (const [reason, expectedMessage] of cases) {
+    await withCapture(async (capturePath) => {
+      const events = await collect(
+        fakeV2({ capturePath, events: [textDelta("partial"), executionInterrupted(reason)], succeed: false }),
+      );
+      const error = final(events);
+      assert.equal(error.stopReason, "error");
+      assert.equal(error.errorMessage, expectedMessage);
+      assert.equal(runs(capturePath).length, 0, "an interrupted turn never falls back");
+    });
+  }
+});
+
+test("streamOpenCode maps OpenCode v2 length and max_tokens step finishes to stopReason length", async () => {
+  for (const finish of ["length", "max_tokens"]) {
+    const events = await collect(fakeV2({ events: [...streamedText(["cut off"]), stepEnded(finish)] }));
+    const last = events.at(-1);
+    assert.equal(last?.type, "done", finish);
+    assert.equal(last.reason, "length", finish);
+    assert.equal(last.message.stopReason, "length", finish);
+    assert.deepEqual(last.message.content, [{ type: "text", text: "cut off" }], finish);
+  }
+});
+
+test("streamOpenCode falls back to opencode run when an OpenCode v2 in-session rescue fails before acceptance", async () => {
+  await withCapture(async (capturePath) => {
+    await withFakeOpenCode(
+      fakeV2({
+        capturePath,
+        sessionId: "ses_rescue_fallback",
+        events: [toolInput("call_1", "bash"), toolFailed("call_1", { type: "unknown", message: "Tool bash is disabled" })],
+        correctionPromptStatus: 500,
+        runEvents: [{ type: "text", part: { text: "rescued via run" } }],
+      }),
+      async () => {
+        const first = await streamOpenCode(fakeModel(), fakeContext()).result();
+        assert.equal(first.stopReason, "stop", first.errorMessage);
+        assert.deepEqual(first.content, [{ type: "text", text: "rescued via run" }]);
+
+        // A later turn skips the v2 server because serverUnavailableFor was set.
+        const second = await streamOpenCode(fakeModel(), fakeContext()).result();
+        assert.equal(second.stopReason, "stop", second.errorMessage);
+        assert.deepEqual(second.content, [{ type: "text", text: "rescued via run" }]);
+      },
+    );
+
+    assert.equal(prompts(capturePath).length, 2, "initial prompt plus rejected correction prompt");
+    const [rescueRun, nextRun] = runs(capturePath);
+    assert.equal(runs(capturePath).length, 2);
+    const rescueCli = rescueRun?.cli ?? [];
+    assert.equal(rescueCli[rescueCli.indexOf("--session") + 1], "ses_rescue_fallback");
+    assert.ok(nextRun?.cli?.includes("--standalone"));
+    assert.ok(!nextRun?.cli?.includes("--session"));
+    assert.equal(
+      readCaptured(capturePath).filter((entry) => entry.path === "/api/event").length,
+      2,
+      "initial turn plus rescue attempt only; later turns skip the server",
+    );
+  });
+});
+
+test("streamOpenCode tolerates a 404 OpenCode v2 permission reply for an already-settled ask", async () => {
+  await withCapture(async (capturePath) => {
+    const events = await collect(
+      fakeV2({
+        capturePath,
+        permissionReplyStatus: 404,
+        events: [
+          toolInput("call_1", "read"),
+          toolCalled("call_1", { path: "hello.txt" }),
+          permissionAsked("per_settled", "call_1"),
+          stepEnded("tool-calls"),
+          ...streamedText(["continued after 404"]),
+          stepEnded("stop"),
+        ],
+      }),
+    );
+    const done = final(events);
+    assert.equal(done.stopReason, "stop", done.errorMessage);
+    assert.deepEqual(done.content, [{ type: "text", text: "continued after 404" }]);
+    const replies = readCaptured(capturePath).filter((entry) => entry.path?.endsWith("/reply"));
+    assert.equal(replies.length, 1);
+    assert.equal(
+      replies[0]?.path,
+      "/api/session/ses_daec58c86ffeRbfmdW5HpJXtWc/permission/per_settled/reply",
+    );
+    assert.equal(runs(capturePath).length, 0);
+  });
+});
+
+test("streamOpenCode rethrows a non-404 OpenCode v2 permission reply error without falling back", async () => {
+  await withCapture(async (capturePath) => {
+    const events = await collect(
+      fakeV2({
+        capturePath,
+        permissionReplyStatus: 500,
+        events: [
+          toolInput("call_1", "read"),
+          toolCalled("call_1", { path: "hello.txt" }),
+          permissionAsked("per_err", "call_1"),
+          ...streamedText(["never"]),
+        ],
+      }),
+    );
+    const error = final(events);
+    assert.equal(error.stopReason, "error");
+    assert.match(error.errorMessage ?? "", /failed with 500:/);
+    const replies = readCaptured(capturePath).filter((entry) => entry.path?.endsWith("/reply"));
+    assert.equal(replies.length, 1);
+    assert.equal(runs(capturePath).length, 0, "a post-acceptance reply failure never falls back");
+  });
+});
+
+test("streamOpenCode falls back to opencode run when waitForV2Agent exceeds its deadline", async () => {
+  await withCapture(async (capturePath) => {
+    const started = Date.now();
+    await withFakeOpenCode(fakeV2({ capturePath, agentMisses: 1_000_000 }), async () => {
+      for (const turn of [1, 2]) {
+        const message = await streamOpenCode(fakeModel(), fakeContext(), {
+          timeoutMs: 2_000,
+          agentReadyTimeoutMs: 50,
+          agentReadyPollMs: 10,
+        }).result();
+        assert.equal(message.stopReason, "stop", `turn ${turn}: ${message.errorMessage ?? ""}`);
+        assert.deepEqual(message.content, [{ type: "text", text: "from run" }], `turn ${turn}`);
+      }
+    });
+    assert.ok(Date.now() - started < 5_000, "deadline path completed well under 15s");
+    const agentPolls = readCaptured(capturePath).filter((entry) => entry.path === "/api/agent/pi-model");
+    assert.ok(agentPolls.length >= 2, `expected multiple agent polls before deadline, got ${agentPolls.length}`);
+    assert.equal(created(capturePath).length, 0, "session is never created after agent deadline");
+    const [first, second] = runs(capturePath);
+    assert.equal(runs(capturePath).length, 2);
+    assert.ok(first?.cli?.includes("--standalone"));
+    assert.ok(second?.cli?.includes("--standalone"));
+    assert.equal(
+      readCaptured(capturePath).filter((entry) => entry.path === "/api/event").length,
+      1,
+      "later turns skip the server",
+    );
+  });
+});
+
+test("streamOpenCode falls back to opencode run when OpenCode v2 session creation returns no id", async () => {
+  await withCapture(async (capturePath) => {
+    await withFakeOpenCode(fakeV2({ capturePath, omitSessionId: true }), async () => {
+      for (const turn of [1, 2]) {
+        const message = await streamOpenCode(fakeModel(), fakeContext()).result();
+        assert.equal(message.stopReason, "stop", `turn ${turn}: ${message.errorMessage ?? ""}`);
+        assert.deepEqual(message.content, [{ type: "text", text: "from run" }], `turn ${turn}`);
+      }
+    });
+    assert.equal(created(capturePath).length, 1, "POST /api/session ran once");
+    assert.equal(prompts(capturePath).length, 0, "failed before sending a prompt");
+    const sessionDeletes = readCaptured(capturePath).filter((entry) => entry.cli?.[0] === "session");
+    assert.ok(
+      sessionDeletes.every((entry) => entry.cli?.[2] === "ses-run"),
+      "no server session delete attempted without an id",
+    );
+    const [first, second] = runs(capturePath);
+    assert.equal(runs(capturePath).length, 2);
+    assert.ok(first?.cli?.includes("--standalone"));
+    assert.ok(second?.cli?.includes("--standalone"));
+    assert.equal(
+      readCaptured(capturePath).filter((entry) => entry.path === "/api/event").length,
+      1,
+      "later turns skip the server",
+    );
+  });
 });

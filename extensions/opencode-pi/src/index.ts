@@ -2472,8 +2472,10 @@ async function waitForV2Agent(
   server: OpenCodeServer,
   directory: string,
   signal: AbortSignal,
+  timeoutMs = V2_AGENT_READY_TIMEOUT_MS,
+  pollMs = V2_AGENT_READY_POLL_MS,
 ): Promise<void> {
-  const deadline = Date.now() + V2_AGENT_READY_TIMEOUT_MS;
+  const deadline = Date.now() + timeoutMs;
   for (;;) {
     try {
       await v2Request(server, "GET", `/api/agent/${AGENT_ID}?${v2LocationQuery(directory)}`, undefined, signal);
@@ -2482,9 +2484,9 @@ async function waitForV2Agent(
       if (signal.aborted || !/ failed with 404:/.test(String(error))) throw error;
     }
     if (Date.now() >= deadline) {
-      throw new Error(`OpenCode did not load the ${AGENT_ID} agent within ${V2_AGENT_READY_TIMEOUT_MS}ms`);
+      throw new Error(`OpenCode did not load the ${AGENT_ID} agent within ${timeoutMs}ms`);
     }
-    await delay(V2_AGENT_READY_POLL_MS, undefined, { signal });
+    await delay(pollMs, undefined, { signal });
   }
 }
 
@@ -2507,6 +2509,8 @@ async function runOpenCodeV2ServerTurn(params: {
   reasoning: boolean;
   signal?: AbortSignal;
   timeoutMs: number;
+  agentReadyTimeoutMs?: number;
+  agentReadyPollMs?: number;
   model: Model<Api>;
   output: AssistantMessage;
   sink: OpenCodeStreamSink;
@@ -2641,7 +2645,13 @@ async function runOpenCodeV2ServerTurn(params: {
     });
     try {
       try {
-        await waitForV2Agent(server, directory, controller.signal);
+        await waitForV2Agent(
+          server,
+          directory,
+          controller.signal,
+          params.agentReadyTimeoutMs,
+          params.agentReadyPollMs,
+        );
         let sessionId = params.sessionId;
         if (!sessionId) {
           const created = await request("POST", "/api/session", {
@@ -2738,7 +2748,10 @@ function buildNativeToolCorrection(tool: string): string {
 export function streamOpenCode(
   model: Model<Api>,
   context: Context,
-  options?: SimpleStreamOptions,
+  options?: SimpleStreamOptions & {
+    agentReadyTimeoutMs?: number;
+    agentReadyPollMs?: number;
+  },
 ): AssistantMessageEventStream {
   const stream = createAssistantMessageEventStream();
 
@@ -2993,6 +3006,8 @@ export function streamOpenCode(
                 reasoning: Boolean(requestedReasoning && requestedReasoning !== "off"),
                 signal: options?.signal,
                 timeoutMs: turnTimeoutMs,
+                agentReadyTimeoutMs: options?.agentReadyTimeoutMs,
+                agentReadyPollMs: options?.agentReadyPollMs,
                 model,
                 output,
                 sink,
@@ -3142,6 +3157,8 @@ export function streamOpenCode(
                   reasoning: Boolean(requestedReasoning && requestedReasoning !== "off"),
                   signal: options?.signal,
                   timeoutMs: turnTimeoutMs,
+                  agentReadyTimeoutMs: options?.agentReadyTimeoutMs,
+                  agentReadyPollMs: options?.agentReadyPollMs,
                   model,
                   output,
                   sink,

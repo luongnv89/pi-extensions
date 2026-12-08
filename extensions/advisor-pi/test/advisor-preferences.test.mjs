@@ -116,12 +116,54 @@ function preferenceFiles(root) {
 	return existsSync(directory) ? readdirSync(directory).filter((name) => name.endsWith(".json")) : [];
 }
 
-async function waitForFiles(paths) {
-	const deadline = Date.now() + 2_000;
+const DEFAULT_WAIT_FOR_FILES_MS = 2_000;
+const SPAWN_WAIT_FOR_FILES_MS = 10_000;
+const CHILD_EXIT_TIMEOUT_MS = 2_000;
+
+async function waitForFiles(paths, timeoutMs = DEFAULT_WAIT_FOR_FILES_MS) {
+	const deadline = Date.now() + timeoutMs;
 	while (!paths.every(existsSync) && Date.now() < deadline) {
 		await new Promise((resolve) => setTimeout(resolve, 5));
 	}
 	assert.ok(paths.every(existsSync), `timed out waiting for ${paths.join(", ")}`);
+}
+
+async function killChild(child) {
+	if (!child || child.pid === undefined || child.exitCode !== null || child.signalCode !== null) return;
+	let onDone;
+	let timer;
+	try {
+		const exited = new Promise((resolve) => {
+			onDone = resolve;
+			child.once("exit", onDone);
+			child.once("error", onDone);
+		});
+		try {
+			child.kill("SIGKILL");
+		} catch (error) {
+			if (error?.code !== "ESRCH") throw error;
+			return;
+		}
+		await Promise.race([
+			exited,
+			new Promise((resolve) => {
+				timer = setTimeout(() => {
+					child.stdin?.destroy();
+					child.stdout?.destroy();
+					child.stderr?.destroy();
+					child.unref();
+					resolve();
+				}, CHILD_EXIT_TIMEOUT_MS);
+				timer.unref?.();
+			}),
+		]);
+	} finally {
+		clearTimeout(timer);
+		if (onDone) {
+			child.off("exit", onDone);
+			child.off("error", onDone);
+		}
+	}
 }
 
 describe("durable advisor-pi preferences", { concurrency: false }, () => {
@@ -389,11 +431,12 @@ if (!(await savePreferencesPatch(${JSON.stringify(patch)}, process.env.PI_CODING
 
 	it("ignores an orphan temp left by a killed writer", async () => {
 		const temp = withAgentDir();
+		let child;
 		try {
 			assert.equal(await savePreferencesPatch({ enabled: false }, temp.root), true);
 			const readyPath = join(temp.root, "writer-ready");
 			const moduleUrl = new URL("../dist/preferences.js", import.meta.url).href;
-			const child = spawn(process.execPath, [
+			child = spawn(process.execPath, [
 				"--input-type=module", "-e",
 				`import fs from "node:fs";
 import { syncBuiltinESMExports } from "node:module";
@@ -402,18 +445,21 @@ syncBuiltinESMExports();
 const { savePreferencesPatch } = await import(${JSON.stringify(moduleUrl)});
 await savePreferencesPatch({ enabled: true }, ${JSON.stringify(temp.root)});`,
 			]);
-			await waitForFiles([readyPath]);
+			await waitForFiles([readyPath], SPAWN_WAIT_FOR_FILES_MS);
 			const orphanName = readdirSync(preferencesPath(temp.root)).find((name) => name.startsWith(`.${PREFERENCE_FILE_NAMES.enabled}.`) && name.endsWith(".tmp"));
 			assert.ok(orphanName);
 			const orphanPath = join(preferencesPath(temp.root), orphanName);
-			child.kill("SIGKILL");
-			await new Promise((resolve) => child.once("exit", resolve));
+			await killChild(child);
 			assert.equal(loadPreferences(temp.root).enabled, false);
 			assert.equal(await savePreferencesPatch({ enabled: true }, temp.root), true);
 			assert.equal(loadPreferences(temp.root).enabled, true);
 			assert.equal(existsSync(orphanPath), true);
 		} finally {
-			temp.cleanup();
+			try {
+				await killChild(child);
+			} finally {
+				temp.cleanup();
+			}
 		}
 	});
 

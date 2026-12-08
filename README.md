@@ -88,7 +88,7 @@ pi install npm:advisor-pi   # then /reload in Pi
 Pin a version, install project-local, or try without installing:
 
 ```bash
-pi install npm:opencode-pi@1.5.0
+pi install npm:opencode-pi@1.6.0
 ```
 
 ```bash

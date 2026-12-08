@@ -1,6 +1,6 @@
 {
   "name": "model-debugger",
-  "version": "1.1.0",
+  "version": "1.1.1",
   "description": "Debug Pi model interactions: log requests, detect silent failures, track model selection",
   "type": "module",
   "main": "./index.ts",

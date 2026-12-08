@@ -1,0 +1,76 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  hygiene:
+    name: Pre-commit checks
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - uses: actions/cache@v4
+        with:
+          path: ~/.cache/pre-commit
+          key: pre-commit-${{ runner.os }}-${{ hashFiles('.pre-commit-config.yaml') }}
+      - run: pip install pre-commit
+      # Typecheck and tests run per extension in the job below.
+      - run: pre-commit run --all-files --show-diff-on-failure
+        env:
+          SKIP: extension-typecheck,extension-test
+
+  discover:
+    name: List extensions
+    runs-on: ubuntu-latest
+    outputs:
+      extensions: ${{ steps.list.outputs.extensions }}
+    steps:
+      - uses: actions/checkout@v4
+      - id: list
+        run: |
+          echo "extensions=$(find extensions -mindepth 2 -maxdepth 2 -name package.json \
+            | cut -d/ -f2 | sort | jq -R . | jq -sc .)" >> "$GITHUB_OUTPUT"
+
+  extension:
+    name: ${{ matrix.extension }}
+    needs: discover
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        extension: ${{ fromJson(needs.discover.outputs.extensions) }}
+    defaults:
+      run:
+        working-directory: extensions/${{ matrix.extension }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: extensions/*/package-lock.json
+      - name: Install dependencies
+        run: |
+          if [ -f package-lock.json ]; then npm ci; else echo "no lockfile, skipping install"; fi
+      - name: Typecheck
+        working-directory: .
+        run: scripts/check-extensions.sh typecheck extensions/${{ matrix.extension }}/package.json
+      - name: Test
+        working-directory: .
+        run: scripts/check-extensions.sh test extensions/${{ matrix.extension }}/package.json

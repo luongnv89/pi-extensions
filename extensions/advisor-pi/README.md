@@ -102,7 +102,7 @@ Published on npm: [`advisor-pi`](https://www.npmjs.com/package/advisor-pi). Regi
 
 ```bash
 pi install npm:advisor-pi
-pi install npm:advisor-pi@1.0.0   # pin version
+pi install npm:advisor-pi@1.2.1   # pin version
 pi install -l npm:advisor-pi      # project-local (.pi/settings.json)
 pi -e npm:advisor-pi              # one session, no install
 ```
