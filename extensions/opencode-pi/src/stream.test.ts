@@ -70,10 +70,16 @@ type FakeServerConfig = {
   sessionId?: string;
   /** Server events sent after a prompt; `{ waitFor: path }` pauses until the file exists. */
   events?: unknown[];
+  /** Events replayed instead of `events` when an in-session native-tool correction arrives. */
+  correctionEvents?: unknown[];
   /** Send session.status idle after the events (default true). */
   idle?: boolean;
   /** Permission IDs whose reply answers 404, as if already settled. */
   settledPermissions?: string[];
+  /** Record the UTF-8 contents of the first attached image file while serving a prompt. */
+  recordImage?: boolean;
+  /** Record the generated v1 `.opencode/agents/{pi-model,title}.md` files while serving a prompt. */
+  recordAgents?: boolean;
 };
 
 /**
@@ -133,11 +139,25 @@ http.createServer((req, res) => {
       return;
     }
     const sessionID = prompt[1];
+    if (config.recordImage) {
+      const image = entry.body.parts.find((part) => part.type === "file");
+      if (image) record({ path: "(image read)", imageText: fs.readFileSync(require("node:url").fileURLToPath(image.url), "utf8") });
+    }
+    if (config.recordAgents) {
+      record({
+        path: "(agents read)",
+        agent: fs.readFileSync(require("node:path").join(entry.directory, ".opencode", "agents", "pi-model.md"), "utf8"),
+        title: fs.readFileSync(require("node:path").join(entry.directory, ".opencode", "agents", "title.md"), "utf8"),
+      });
+    }
     res.writeHead(204);
     res.end();
     send(withSession({ type: "message.updated", properties: { info: { id: "msg_user", role: "user" } } }, sessionID));
     send(withSession({ type: "message.part.updated", properties: { part: { id: "prt_prompt", messageID: "msg_user", type: "text", text: entry.body.parts.at(-1).text } } }, sessionID));
-    for (const event of config.events) {
+    const events = config.correctionEvents && /You invoked OpenCode's native/.test(entry.body.parts.at(-1).text)
+      ? config.correctionEvents
+      : config.events;
+    for (const event of events) {
       if (event.waitFor) await wait(event.waitFor);
       else send(withSession(event, sessionID));
     }
@@ -208,23 +228,39 @@ function trackSpawns(): () => Promise<void> {
   return async () => {
     childProcess.spawn = original;
     syncBuiltinESMExports();
-    await Promise.all(children.map(exited));
+    await Promise.all(children.map((child) => exited(child)));
   };
 }
 
-/** Resolves once `child` has exited, or after a bound if it never does. */
-function exited(child: ChildProcess): Promise<void> {
-  if (child.exitCode !== null || child.signalCode !== null) return Promise.resolve();
+const CHILD_EXIT_TIMEOUT_MS = 10_000;
+
+/** Resolves `true` once `child` has exited, or `false` after `timeoutMs` if it never does. */
+function exited(child: ChildProcess, timeoutMs = CHILD_EXIT_TIMEOUT_MS): Promise<boolean> {
+  if (child.exitCode !== null || child.signalCode !== null) return Promise.resolve(true);
   return new Promise((resolve) => {
     // A ref'd timer: the server child is unref()'d, so the loop could drain first.
-    const timer = setTimeout(done, 10_000);
-    function done() {
+    const timer = setTimeout(() => done(false), timeoutMs);
+    function done(closed: boolean) {
       clearTimeout(timer);
-      resolve();
+      child.off("exit", onDone);
+      child.off("error", onDone);
+      resolve(closed);
     }
-    child.once("exit", done);
-    child.once("error", done);
+    function onDone() {
+      done(true);
+    }
+    child.once("exit", onDone);
+    child.once("error", onDone);
   });
+}
+
+async function assertChildExits(child: ChildProcess, timeoutMs = CHILD_EXIT_TIMEOUT_MS): Promise<void> {
+  const closed = await exited(child, timeoutMs);
+  if (!closed) {
+    // Force-kill so outer cleanup does not wait another full timeout.
+    child.kill("SIGKILL");
+    assert.fail(`shared server child did not exit within ${timeoutMs}ms after idle shutdown`);
+  }
 }
 
 async function withFakeOpenCode<T>(
@@ -446,12 +482,7 @@ test("streamOpenCode sends the agent, model, variant, and image files to the ser
     };
     // The bridge removes the one-shot image directory once the turn ends, so
     // the server reads the image while the prompt is being served.
-    const script = fakeServer({ capturePath }).replace(
-      "res.writeHead(204);",
-      `const image = entry.body.parts.find((part) => part.type === "file");
-    if (image) record({ path: "(image read)", imageText: fs.readFileSync(require("node:url").fileURLToPath(image.url), "utf8") });
-    res.writeHead(204);`,
-    );
+    const script = fakeServer({ capturePath, recordImage: true });
     const message = await withFakeOpenCode(script, () =>
       streamOpenCode(model, context, { reasoning: "high" }).result(),
     );
@@ -476,13 +507,7 @@ test("streamOpenCode sends the agent, model, variant, and image files to the ser
 test("streamOpenCode writes the v1 agent and disables OpenCode's title agent", async () => {
   await withCapture(async (capturePath) => {
     await withFakeOpenCode(
-      fakeServer({ capturePath }).replace(
-        "res.writeHead(204);",
-        `entry.agent = fs.readFileSync(require("node:path").join(entry.directory, ".opencode", "agents", "pi-model.md"), "utf8");
-    entry.title = fs.readFileSync(require("node:path").join(entry.directory, ".opencode", "agents", "title.md"), "utf8");
-    record(entry);
-    res.writeHead(204);`,
-      ),
+      fakeServer({ capturePath, recordAgents: true }),
       () => streamOpenCode(fakeModel(), fakeContext()).result(),
     );
     const prompt = readCaptured(capturePath).find((entry) => "agent" in entry) as Captured & { agent: string; title: string };
@@ -570,12 +595,11 @@ function rescueServer(config: {
   firstEvents: unknown[];
   correctionEvents: unknown[];
 }): string {
-  return fakeServer({ capturePath: config.capturePath, events: config.firstEvents }).replace(
-    "for (const event of config.events) {",
-    "const events = /You invoked OpenCode's native/.test(entry.body.parts.at(-1).text) ? " +
-      JSON.stringify(config.correctionEvents) +
-      " : config.events;\n    for (const event of events) {",
-  );
+  return fakeServer({
+    capturePath: config.capturePath,
+    events: config.firstEvents,
+    correctionEvents: config.correctionEvents,
+  });
 }
 
 function disabledToolError(id: string, tool: string) {
@@ -868,17 +892,24 @@ require("node:http").createServer(() => undefined).listen(0, "127.0.0.1", functi
       assert.equal(server.child.killed, true, "the server was not signalled to stop");
 
       t.mock.timers.reset();
-      if (server.child.exitCode === null && server.child.signalCode === null) {
-        // The server child is unref()'d, so hold a ref'd timer until it exits;
-        // otherwise the event loop can drain first and cancel this test.
-        await new Promise<void>((resolve) => {
-          const keepAlive = setInterval(() => undefined, 1_000);
-          server.child.once("exit", () => {
-            clearInterval(keepAlive);
-            resolve();
-          });
-        });
-      }
+      await assertChildExits(server.child);
     },
   );
+});
+
+test("assertChildExits fails within its time limit when a child does not exit", async () => {
+  const child = childProcess.spawn(process.execPath, ["-e", "setInterval(() => {}, 10_000)"], {
+    stdio: "ignore",
+  });
+  child.unref();
+  try {
+    await assert.rejects(
+      () => assertChildExits(child, 100),
+      /shared server child did not exit within 100ms after idle shutdown/,
+    );
+    assert.equal(await exited(child, CHILD_EXIT_TIMEOUT_MS), true, "timed-out child was not killed");
+  } finally {
+    if (child.exitCode === null && child.signalCode === null) child.kill("SIGKILL");
+    await exited(child, CHILD_EXIT_TIMEOUT_MS);
+  }
 });
