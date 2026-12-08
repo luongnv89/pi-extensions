@@ -35,11 +35,13 @@ repos:
         name: typecheck changed extensions (tsc --noEmit)
         entry: scripts/check-extensions.sh typecheck
         language: system
+        require_serial: true
         files: ^extensions/[^/]+/(src/.*\.ts|tsconfig\.json|package\.json)$
 
       - id: extension-test
         name: test changed extensions
         entry: scripts/check-extensions.sh test
         language: system
+        require_serial: true
         files: ^extensions/
         stages: [pre-push]
