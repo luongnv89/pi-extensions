@@ -7,9 +7,10 @@ import {
   rmSync,
   writeFileSync,
 } from "node:fs";
+import childProcess, { type ChildProcess } from "node:child_process";
+import { syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { fileURLToPath } from "node:url";
 import test, { mock } from "node:test";
 import type {
   Api,
@@ -188,6 +189,44 @@ function restoreEnv(key: string, value: string | undefined): void {
   else process.env[key] = value;
 }
 
+/**
+ * Record every process the code under test spawns until the returned
+ * function is called, which restores spawn and waits for them to exit. The
+ * stopped fake server and a fire-and-forget `session delete` can otherwise
+ * still be writing into a temp dir the test is removing.
+ */
+function trackSpawns(): () => Promise<void> {
+  const original = childProcess.spawn;
+  const children: ChildProcess[] = [];
+  childProcess.spawn = ((...args: Parameters<typeof original>) => {
+    const child = original(...args);
+    children.push(child);
+    return child;
+  }) as typeof original;
+  // Rebinds the named `spawn` export that index.ts and server.ts import.
+  syncBuiltinESMExports();
+  return async () => {
+    childProcess.spawn = original;
+    syncBuiltinESMExports();
+    await Promise.all(children.map(exited));
+  };
+}
+
+/** Resolves once `child` has exited, or after a bound if it never does. */
+function exited(child: ChildProcess): Promise<void> {
+  if (child.exitCode !== null || child.signalCode !== null) return Promise.resolve();
+  return new Promise((resolve) => {
+    // A ref'd timer: the server child is unref()'d, so the loop could drain first.
+    const timer = setTimeout(done, 10_000);
+    function done() {
+      clearTimeout(timer);
+      resolve();
+    }
+    child.once("exit", done);
+    child.once("error", done);
+  });
+}
+
 async function withFakeOpenCode<T>(
   script: string,
   run: () => Promise<T>,
@@ -200,12 +239,14 @@ async function withFakeOpenCode<T>(
 
   const previousBin = process.env.OPENCODE_PI_BIN;
   process.env.OPENCODE_PI_BIN = binPath;
+  const settled = trackSpawns();
   try {
     return await run();
   } finally {
     stopOpenCodeServer();
+    await settled();
     restoreEnv("OPENCODE_PI_BIN", previousBin);
-    rmSync(dir, { recursive: true, force: true });
+    rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
   }
 }
 
@@ -227,7 +268,10 @@ function textDeltas(events: AssistantMessageEvent[]): string[] {
 
 function withCapture<T>(run: (capturePath: string) => Promise<T>): Promise<T> {
   const dir = mkdtempSync(join(tmpdir(), "opencode-pi-capture-"));
-  return run(join(dir, "requests.jsonl")).finally(() => rmSync(dir, { recursive: true, force: true }));
+  // The stopped fake server can still be writing here; retry ENOTEMPTY/EBUSY.
+  return run(join(dir, "requests.jsonl")).finally(() =>
+    rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }),
+  );
 }
 
 /** Push `text` through a fresh filter in the given chunks; returns what it showed. */
@@ -400,7 +444,15 @@ test("streamOpenCode sends the agent, model, variant, and image files to the ser
         },
       ],
     };
-    const message = await withFakeOpenCode(fakeServer({ capturePath }), () =>
+    // The bridge removes the one-shot image directory once the turn ends, so
+    // the server reads the image while the prompt is being served.
+    const script = fakeServer({ capturePath }).replace(
+      "res.writeHead(204);",
+      `const image = entry.body.parts.find((part) => part.type === "file");
+    if (image) record({ path: "(image read)", imageText: fs.readFileSync(require("node:url").fileURLToPath(image.url), "utf8") });
+    res.writeHead(204);`,
+    );
+    const message = await withFakeOpenCode(script, () =>
       streamOpenCode(model, context, { reasoning: "high" }).result(),
     );
 
@@ -413,7 +465,8 @@ test("streamOpenCode sends the agent, model, variant, and image files to the ser
     assert.equal(file.type, "file");
     assert.equal(file.mime, "image/png");
     assert.equal(file.filename, "image-001.png");
-    assert.equal(readFileSync(fileURLToPath(file.url), "utf8"), "png");
+    const served = readCaptured(capturePath).find((entry) => "imageText" in entry) as { imageText?: string } | undefined;
+    assert.equal(served?.imageText, "png");
     assert.match(text.text, /# Pi\/OpenCode bridge instructions/);
     assert.match(text.text, /OpenCode's <env> block describes the bridge's scratch directory/);
     assert.match(prompt?.directory ?? "", /opencode-pi-/);
@@ -816,7 +869,15 @@ require("node:http").createServer(() => undefined).listen(0, "127.0.0.1", functi
 
       t.mock.timers.reset();
       if (server.child.exitCode === null && server.child.signalCode === null) {
-        await new Promise((resolve) => server.child.once("exit", resolve));
+        // The server child is unref()'d, so hold a ref'd timer until it exits;
+        // otherwise the event loop can drain first and cancel this test.
+        await new Promise<void>((resolve) => {
+          const keepAlive = setInterval(() => undefined, 1_000);
+          server.child.once("exit", () => {
+            clearInterval(keepAlive);
+            resolve();
+          });
+        });
       }
     },
   );
