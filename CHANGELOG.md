@@ -11,6 +11,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - **timestamp-pi**: Added an independently persisted cache-countdown toggle (#158), available as `/timestamp-pi cache on|off|toggle` and from the TUI menu, so local-model users can keep message timestamps without the 5-minute cache-miss countdown.
 
+### Fixed
+
+- **opencode-pi**: The Windows CLI resolver accepts the extensionless `node` entrypoint shipped by `opencode-ai` 1.0.63 through 1.15.0 (#181).
+
 ## [0.4.0] — 2026-12-08
 
 ### Added
