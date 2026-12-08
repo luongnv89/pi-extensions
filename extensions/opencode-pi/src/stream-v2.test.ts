@@ -7,6 +7,8 @@ import {
   rmSync,
   writeFileSync,
 } from "node:fs";
+import childProcess, { type ChildProcess } from "node:child_process";
+import { syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
@@ -280,6 +282,44 @@ function restoreEnv(key: string, value: string | undefined): void {
   else process.env[key] = value;
 }
 
+/**
+ * Record every process the code under test spawns until the returned
+ * function is called, which restores spawn and waits for them to exit. The
+ * stopped fake server and a fire-and-forget `session delete` can otherwise
+ * still be writing into a temp dir the test is removing.
+ */
+function trackSpawns(): () => Promise<void> {
+  const original = childProcess.spawn;
+  const children: ChildProcess[] = [];
+  childProcess.spawn = ((...args: Parameters<typeof original>) => {
+    const child = original(...args);
+    children.push(child);
+    return child;
+  }) as typeof original;
+  // Rebinds the named `spawn` export that index.ts and server.ts import.
+  syncBuiltinESMExports();
+  return async () => {
+    childProcess.spawn = original;
+    syncBuiltinESMExports();
+    await Promise.all(children.map(exited));
+  };
+}
+
+/** Resolves once `child` has exited, or after a bound if it never does. */
+function exited(child: ChildProcess): Promise<void> {
+  if (child.exitCode !== null || child.signalCode !== null) return Promise.resolve();
+  return new Promise((resolve) => {
+    // A ref'd timer: the server child is unref()'d, so the loop could drain first.
+    const timer = setTimeout(done, 10_000);
+    function done() {
+      clearTimeout(timer);
+      resolve();
+    }
+    child.once("exit", done);
+    child.once("error", done);
+  });
+}
+
 async function withFakeOpenCode<T>(script: string, run: () => Promise<T>): Promise<T> {
   const dir = mkdtempSync(join(tmpdir(), "opencode-pi-fake-bin-"));
   const binPath = join(dir, "opencode-fake.js");
@@ -288,10 +328,12 @@ async function withFakeOpenCode<T>(script: string, run: () => Promise<T>): Promi
 
   const previousBin = process.env.OPENCODE_PI_BIN;
   process.env.OPENCODE_PI_BIN = binPath;
+  const settled = trackSpawns();
   try {
     return await run();
   } finally {
     stopOpenCodeServer();
+    await settled();
     restoreEnv("OPENCODE_PI_BIN", previousBin);
     rmSync(dir, { recursive: true, force: true });
   }
