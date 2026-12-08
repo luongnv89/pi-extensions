@@ -29,6 +29,17 @@ process.on("SIGTERM", stop);
 child.on("exit", (code) => process.exit(code ?? 1));
 child.on("error", (error) => { console.error(String(error)); process.exit(1); });`;
 
+/**
+ * A launchable command: an executable plus the arguments that must come first.
+ * A native binary needs none, while an npm/pnpm shim that launches a JavaScript
+ * entrypoint needs `node <cli.js>` in front of `serve`.
+ */
+export type LaunchCommand = { command: string; args: string[] };
+
+function normalizeCommand(bin: string | LaunchCommand): LaunchCommand {
+  return typeof bin === "string" ? { command: bin, args: [] } : bin;
+}
+
 const LOOPBACK_HOSTS = new Set(["127.0.0.1", "[::1]", "localhost"]);
 
 /**
@@ -71,6 +82,8 @@ export type CliDialect = "v1" | "v2";
 
 export type OpenCodeServer = {
   bin: string;
+  /** Arguments the command needs before `serve`, e.g. the script of a Node-based shim. */
+  prefixArgs: string[];
   dialect: CliDialect;
   url: string;
   authorization: string;
@@ -86,11 +99,12 @@ let activeUses = 0;
 let idleTimer: ReturnType<typeof setTimeout> | undefined;
 
 export function launch(
-  bin: string,
+  bin: string | LaunchCommand,
   env: NodeJS.ProcessEnv,
   spawnChild: typeof spawn = spawn,
   dialect: CliDialect = "v1",
 ): Promise<OpenCodeServer> {
+  const { command, args } = normalizeCommand(bin);
   const password = randomBytes(24).toString("hex");
   const child = spawnChild(process.execPath, ["-e", WATCHDOG], {
     stdio: ["pipe", "pipe", "pipe"],
@@ -101,8 +115,8 @@ export function launch(
       // OpenCode v2 rejects `--pure` ("Unrecognized flag").
       OPENCODE_PI_SERVE_ARGV: JSON.stringify(
         dialect === "v2"
-          ? [bin, "serve", "--hostname", "127.0.0.1", "--port", "0"]
-          : [bin, "serve", "--pure", "--hostname", "127.0.0.1", "--port", "0"],
+          ? [command, ...args, "serve", "--hostname", "127.0.0.1", "--port", "0"]
+          : [command, ...args, "serve", "--pure", "--hostname", "127.0.0.1", "--port", "0"],
       ),
       OPENCODE_SERVER_USERNAME: "opencode",
       OPENCODE_SERVER_PASSWORD: password,
@@ -141,7 +155,8 @@ export function launch(
       child.removeListener("exit", onExit);
       child.on("exit", () => forget(instance));
       const instance: OpenCodeServer = {
-        bin,
+        bin: command,
+        prefixArgs: args,
         dialect,
         url,
         authorization: `Basic ${Buffer.from(`opencode:${password}`).toString("base64")}`,
@@ -170,21 +185,23 @@ function forget(instance: OpenCodeServer): void {
 }
 
 async function ensureServer(
-  bin: string,
+  requested: string | LaunchCommand,
   env: NodeJS.ProcessEnv,
   dialect: CliDialect,
 ): Promise<OpenCodeServer> {
+  const command = normalizeCommand(requested);
   const current = await server?.catch(() => undefined);
   if (
     current &&
-    current.bin === bin &&
+    current.bin === command.command &&
+    current.prefixArgs.join("\u0000") === command.args.join("\u0000") &&
     current.dialect === dialect &&
     current.child.exitCode === null
   ) {
     return current;
   }
   if (current) stopOpenCodeServer();
-  const started = launch(bin, env, spawn, dialect);
+  const started = launch(command, env, spawn, dialect);
   server = started;
   try {
     running = await started;
@@ -200,7 +217,7 @@ async function ensureServer(
  * server stops after {@link IDLE_SHUTDOWN_MS} without a turn.
  */
 export async function withOpenCodeServer<T>(
-  bin: string,
+  bin: string | LaunchCommand,
   env: NodeJS.ProcessEnv,
   use: (server: OpenCodeServer) => Promise<T>,
   dialect: CliDialect = "v1",
