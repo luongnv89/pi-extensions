@@ -307,7 +307,11 @@ export function resolveOpencodeCommand(
     for (const extension of extensions) {
       const candidate = join(directory, `opencode${extension}`);
       if (!exists(candidate)) continue;
-      if (!/\.(cmd|bat)$/i.test(candidate)) return { command: candidate, args: [] };
+      // Only a native image runs on its own. PATHEXT can list .PS1, .JS and
+      // .VBS, and handing one of those to spawn() fails exactly like the raw
+      // shim did, so keep looking instead of returning it.
+      if (/\.(exe|com)$/i.test(candidate)) return { command: candidate, args: [] };
+      if (!/\.(cmd|bat)$/i.test(candidate)) continue;
       const viaShim = shimCommand(candidate, exists);
       if (viaShim) return viaShim;
     }
@@ -315,13 +319,21 @@ export function resolveOpencodeCommand(
   return { command: "opencode", args: [] };
 }
 
-/** The command alone, for logs, cache keys and messages. */
+/**
+ * The command with its fixed arguments, for logs, cache keys and messages.
+ *
+ * A `node <script>` shim resolves to the interpreter plus the entrypoint, so
+ * the arguments are part of the identity: two installs that share `node` would
+ * otherwise share one model cache, and `status` would report the interpreter
+ * instead of the CLI.
+ */
 export function resolveOpencodeBinary(
   env: NodeJS.ProcessEnv = process.env,
   platform: NodeJS.Platform = process.platform,
   exists: (path: string) => boolean = existsSync,
 ): string {
-  return resolveOpencodeCommand(env, platform, exists).command;
+  const { command, args } = resolveOpencodeCommand(env, platform, exists);
+  return [command, ...args].join(" ");
 }
 
 /**
@@ -363,24 +375,31 @@ function shimCommand(
   };
   const invocation = [...lines].reverse().find((line) => line.includes("%*"));
   if (!invocation) return undefined;
+  // `cmd-shim` writes the call as `endLocal & goto #_undefined_# 2>NUL ||
+  // title %COMSPEC% & set PATHEXT=... & "%_prog%" "%dp0%\..\cli.js" %*`, so
+  // the first token is `endLocal`, not the program. Scanning every token for a
+  // runnable one keeps a quoted path that contains `&` intact, which splitting
+  // the line on `&` would shred.
   const tokens = [...expand(invocation).matchAll(/"([^"]+)"|(\S+)/g)].map(
     (match) => match[1] ?? match[2] ?? "",
   );
-  const program = tokens[0];
-  if (!program) return undefined;
-  if (/^(?:.*[\\/])?node(?:\.exe)?$/i.test(program)) {
-    const script = tokens.slice(1).find((token) => /\.(?:js|cjs|mjs)$/i.test(token));
-    if (!script || !exists(script)) return undefined;
-    const sibling = join(shimDir, "node.exe");
-    const node = /\.exe$/i.test(program) && exists(program)
-      ? program
-      : exists(sibling)
-        ? sibling
-        : "node";
-    return { command: node, args: [script] };
-  }
-  if (/\.(?:exe|com)$/i.test(program) && exists(program)) {
-    return { command: program, args: [] };
+  for (const [index, program] of tokens.entries()) {
+    if (/^(?:.*[\\/])?node(?:\.exe)?$/i.test(program)) {
+      const script = tokens
+        .slice(index + 1)
+        .find((token) => /\.(?:js|cjs|mjs)$/i.test(token));
+      if (!script || !exists(script)) return undefined;
+      const sibling = join(shimDir, "node.exe");
+      const node = /\.exe$/i.test(program) && exists(program)
+        ? program
+        : exists(sibling)
+          ? sibling
+          : "node";
+      return { command: node, args: [script] };
+    }
+    if (/\.(?:exe|com)$/i.test(program) && exists(program)) {
+      return { command: program, args: [] };
+    }
   }
   return undefined;
 }
@@ -390,7 +409,7 @@ function opencodeCommand(): OpenCodeCommand {
 }
 
 function opencodeBin(): string {
-  return opencodeCommand().command;
+  return resolveOpencodeBinary();
 }
 
 /** OpenCode turns stream through `opencode serve` unless OPENCODE_PI_STREAM is off. */
@@ -3412,10 +3431,14 @@ function providerModel(model: OpenCodeModelInfo) {
 }
 
 function statusLines(): string[] {
+  const binary = opencodeCommand();
+  // A bare name such as `node` is resolved through PATH, so existsSync cannot
+  // see it: only a command carrying a separator names a real file.
+  const onDisk = !/[\\/]/.test(binary.command) || existsSync(binary.command);
   const lines = [
     `Provider: ${PROVIDER_ID}`,
     `OpenCode binary: ${opencodeBin()}`,
-    `OpenCode installed: ${existsSync(opencodeBin()) || opencodeBin() === "opencode" ? "check PATH with /opencode-pi test" : "no"}`,
+    `OpenCode installed: ${onDisk ? "check PATH with /opencode-pi test" : "no"}`,
     `Registered models: ${registeredModels.length}`,
     `Last discovery: ${lastDiscoveryTime ? new Date(lastDiscoveryTime).toLocaleString() : "never"}`,
   ];

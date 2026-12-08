@@ -2867,6 +2867,45 @@ test("opencode-pi subcommands send all their lines as one notification", async (
   }
 });
 
+// `OpenCode installed:` reports on the command, not on the whole identity: a
+// resolved shim can end in a bare interpreter name that only PATH can resolve.
+test("opencode-pi status reports a bare command as resolved through PATH", async () => {
+  const previousBin = process.env.OPENCODE_PI_BIN;
+  const previousModels = process.env.OPENCODE_PI_MODELS;
+  const dir = mkdtempSync(join(tmpdir(), "opencode-pi-status-bare-"));
+  try {
+    const shim = join(dir, "opencode.cmd");
+    // No `node.exe` beside the shim, so the resolution keeps the bare `node`.
+    writeFileSync(shim, '"%dp0%\\node.exe" "%dp0%\\cli.js" %*\r\n');
+    writeFileSync(join(dir, "cli.js"), "");
+    process.env.OPENCODE_PI_BIN = shim;
+    process.env.OPENCODE_PI_MODELS = "opencode/model-a";
+
+    const captured = panelOpenCodeCommand();
+    await opencodePiExtension(captured.extension);
+    const notifications: string[] = [];
+    await captured.command.handler("status", {
+      mode: "tui",
+      hasUI: true,
+      ui: {
+        notify(message: string) {
+          notifications.push(message);
+        },
+      },
+    });
+
+    assert.match(
+      notifications.join("\n"),
+      /^OpenCode installed: check PATH with \/opencode-pi test$/m,
+    );
+  } finally {
+    await whenStartupChecked();
+    restoreEnv("OPENCODE_PI_BIN", previousBin);
+    restoreEnv("OPENCODE_PI_MODELS", previousModels);
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 test("opencode-pi keeps informational rows in detail and supports Back, another section, Close, and Escape", async () => {
   const previousModels = process.env.OPENCODE_PI_MODELS;
   process.env.OPENCODE_PI_MODELS = "custom-panel-model";
@@ -3346,6 +3385,147 @@ test("resolveOpencodeCommand falls back when a shim names a script that is missi
       command: "opencode",
       args: [],
     });
+  } finally {
+    rmSync(prefix, { recursive: true, force: true });
+  }
+});
+
+test("resolveOpencodeCommand reads the call past a cmd-shim endLocal prefix", () => {
+  const prefix = mkdtempSync(join(tmpdir(), "opencode-pi-shim-endlocal-"));
+  const shim = join(prefix, "opencode.cmd");
+  try {
+    // Copied byte for byte from the npm-installed Pi shim (`pi.cmd` in the npm
+    // prefix), which is the cmd-shim variant that carries the PATHEXT reset on
+    // the `endLocal` line only. The script path it names is the real one.
+    const script = join(
+      prefix,
+      "node_modules",
+      "@earendil-works",
+      "pi-coding-agent",
+      "dist",
+      "bundle",
+      "cli.js",
+    );
+    mkdirSync(dirname(script), { recursive: true });
+    writeFileSync(script, "");
+    writeFileSync(
+      shim,
+      [
+        "@ECHO off",
+        "GOTO start",
+        ":find_dp0",
+        "SET dp0=%~dp0",
+        "EXIT /b",
+        ":start",
+        "SETLOCAL",
+        "CALL :find_dp0",
+        "",
+        'IF EXIST "%dp0%\\node.exe" (',
+        '  SET "_prog=%dp0%\\node.exe"',
+        ") ELSE (",
+        '  SET "_prog=node"',
+        ")",
+        "",
+        'endLocal & goto #_undefined_# 2>NUL || title %COMSPEC% & set PATHEXT=%PATHEXT:;.JS;=;% & "%_prog%"  "%dp0%\\node_modules\\@earendil-works\\pi-coding-agent\\dist\\bundle\\cli.js" %*',
+        "",
+      ].join("\r\n"),
+    );
+    writeFileSync(join(prefix, "node.exe"), "");
+
+    assert.deepEqual(resolveOpencodeCommand({ PATH: prefix, PATHEXT: ".cmd" }, "win32"), {
+      command: join(prefix, "node.exe"),
+      args: [script],
+    });
+  } finally {
+    rmSync(prefix, { recursive: true, force: true });
+  }
+});
+
+test("resolveOpencodeCommand skips a script extension instead of handing it to spawn", () => {
+  const prefix = mkdtempSync(join(tmpdir(), "opencode-pi-ps1-"));
+  try {
+    writeFileSync(join(prefix, "opencode.PS1"), "");
+
+    assert.deepEqual(resolveOpencodeCommand({ PATH: prefix, PATHEXT: ".PS1;.EXE" }, "win32"), {
+      command: "opencode",
+      args: [],
+    });
+  } finally {
+    rmSync(prefix, { recursive: true, force: true });
+  }
+});
+
+test("resolveOpencodeCommand keeps looking after a script extension", () => {
+  const prefix = mkdtempSync(join(tmpdir(), "opencode-pi-ps1-then-cmd-"));
+  const shim = join(prefix, "opencode.CMD");
+  try {
+    writeFileSync(join(prefix, "opencode.PS1"), "");
+    writeFileSync(shim, '"%dp0%\\node.exe" "%dp0%\\cli.js" %*\r\n');
+    writeFileSync(join(prefix, "node.exe"), "");
+    writeFileSync(join(prefix, "cli.js"), "");
+
+    assert.deepEqual(resolveOpencodeCommand({ PATH: prefix, PATHEXT: ".PS1;.CMD" }, "win32"), {
+      command: join(prefix, "node.exe"),
+      args: [join(prefix, "cli.js")],
+    });
+  } finally {
+    rmSync(prefix, { recursive: true, force: true });
+  }
+});
+
+test("resolveOpencodeCommand keeps a quoted path that contains an ampersand", () => {
+  const root = mkdtempSync(join(tmpdir(), "opencode-pi-amp-"));
+  const prefix = join(root, "A & B");
+  const shim = join(prefix, "opencode.cmd");
+  try {
+    mkdirSync(prefix, { recursive: true });
+    writeFileSync(shim, '"%dp0%\\node.exe" "%dp0%\\cli.js" %*\r\n');
+    writeFileSync(join(prefix, "node.exe"), "");
+    writeFileSync(join(prefix, "cli.js"), "");
+
+    assert.deepEqual(resolveOpencodeCommand({ PATH: prefix, PATHEXT: ".cmd" }, "win32"), {
+      command: join(prefix, "node.exe"),
+      args: [join(prefix, "cli.js")],
+    });
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+// `opencode-ai` declares `bin/opencode` with a node shebang and no extension,
+// so a scan for a JavaScript extension finds nothing and the caller falls back
+// to a batch file `spawn()` cannot run.
+test("resolveOpencodeCommand keeps a bare node when no interpreter file exists", () => {
+  const prefix = mkdtempSync(join(tmpdir(), "opencode-pi-bare-node-"));
+  const shim = join(prefix, "opencode.cmd");
+  const script = join(prefix, "cli.js");
+  try {
+    writeFileSync(shim, '"%dp0%\\node.exe" "%dp0%\\cli.js" %*\r\n');
+    writeFileSync(script, "");
+
+    assert.deepEqual(resolveOpencodeCommand({ PATH: prefix, PATHEXT: ".cmd" }, "win32"), {
+      command: "node",
+      args: [script],
+    });
+  } finally {
+    rmSync(prefix, { recursive: true, force: true });
+  }
+});
+
+// `node_modules\.bin\..\terser\bin\cli.js` would otherwise reach the status
+// line, the suggested test command and the model-cache key with `..` in it.
+test("resolveOpencodeBinary keeps a node shim's script in the identity", () => {
+  const prefix = mkdtempSync(join(tmpdir(), "opencode-pi-identity-"));
+  const shim = join(prefix, "opencode.cmd");
+  try {
+    writeFileSync(shim, '"%dp0%\\node.exe" "%dp0%\\cli.js" %*\r\n');
+    writeFileSync(join(prefix, "node.exe"), "");
+    writeFileSync(join(prefix, "cli.js"), "");
+
+    assert.equal(
+      resolveOpencodeBinary({ PATH: prefix, PATHEXT: ".cmd" }, "win32"),
+      `${join(prefix, "node.exe")} ${join(prefix, "cli.js")}`,
+    );
   } finally {
     rmSync(prefix, { recursive: true, force: true });
   }
