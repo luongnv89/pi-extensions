@@ -101,7 +101,7 @@ describe("timestamp-pi TUI command", { concurrency: false }, () => {
 			assert.deepEqual(runtime.selectCalls, [
 				{
 					title: "timestamp-pi",
-					options: ["Disable timestamp-pi (currently enabled)", "Close"],
+					options: ["Disable timestamp-pi (currently enabled)", "Disable cache countdown (currently enabled)", "Close"],
 				},
 			]);
 			assert.equal(existsSync(preferencesPath()), false);
@@ -164,6 +164,51 @@ describe("timestamp-pi TUI command", { concurrency: false }, () => {
 			} finally {
 				temp.cleanup();
 			}
+		}
+	});
+
+	it("disables the cache countdown independently and persists that preference", async () => {
+		const temp = withAgentDir();
+		try {
+			const first = createRuntime({ mode: "rpc" });
+			await first.start();
+			await first.message({ role: "assistant", timestamp: 1000, usage: { cacheRead: 1, cacheWrite: 0 } });
+			assert.equal(typeof first.statuses.get("cache-timestamp-pi"), "string");
+			await first.command("cache off");
+			assert.equal(JSON.parse(readFileSync(preferencesPath(), "utf8")).cacheCountdownEnabled, false);
+			assert.equal(first.statuses.has("cache-timestamp-pi"), false);
+			await first.message({ role: "assistant", timestamp: 2000, usage: { cacheRead: 0, cacheWrite: 1 } });
+			assert.equal(first.statuses.has("cache-timestamp-pi"), false);
+			await first.shutdown();
+
+			const second = createRuntime({ mode: "rpc" });
+			await second.start();
+			await second.message({ role: "assistant", timestamp: 3000, usage: { cacheRead: 1, cacheWrite: 0 } });
+			assert.equal(second.statuses.has("cache-timestamp-pi"), false);
+			await second.command("cache on");
+			await second.message({ role: "assistant", timestamp: 4000, usage: { cacheRead: 1, cacheWrite: 0 } });
+			assert.equal(typeof second.statuses.get("cache-timestamp-pi"), "string");
+			await second.shutdown();
+		} finally {
+			temp.cleanup();
+		}
+	});
+
+	it("toggles the cache countdown from the menu without disabling timestamps", async () => {
+		const temp = withAgentDir();
+		try {
+			const runtime = createRuntime({ selection: "Disable cache countdown (currently enabled)" });
+			await runtime.start();
+			await runtime.command();
+			assert.equal(JSON.parse(readFileSync(preferencesPath(), "utf8")).enabled, true);
+			assert.equal(JSON.parse(readFileSync(preferencesPath(), "utf8")).cacheCountdownEnabled, false);
+			await runtime.message({ role: "user", timestamp: 1000 });
+			assert.equal(runtime.entries.length, 1);
+			await runtime.message({ role: "assistant", timestamp: 2000, usage: { cacheRead: 1, cacheWrite: 0 } });
+			assert.equal(runtime.statuses.has("cache-timestamp-pi"), false);
+			await runtime.shutdown();
+		} finally {
+			temp.cleanup();
 		}
 	});
 });

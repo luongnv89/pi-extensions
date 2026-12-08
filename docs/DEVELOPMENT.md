@@ -377,9 +377,10 @@ select the effort. `AGY_PI_BIN` overrides the binary (`index.ts:69`);
 ### timestamp-pi
 
 `timestamp-pi` renders per-message timestamps via `pi.registerEntryRenderer()`
-(`extensions/timestamp-pi/src/index.ts:172`) and adds a footer status element
-counting down the 5-minute prompt-cache TTL (`CACHE_TTL_MS`, `index.ts:8`;
-yellow under 60s, red once expired, `index.ts:11,223`). Entries are custom
+(`extensions/timestamp-pi/src/index.ts:182`) and adds a footer status element
+counting down the 5-minute prompt-cache TTL (`CACHE_TTL_MS`, `index.ts:14`;
+yellow under 60s, red once expired, `index.ts:17,294-307`). The countdown has an
+independent persisted toggle (`index.ts:208-219,253-261`). Entries are custom
 session entries, so history survives reloads and never reaches the LLM.
 
 ## Adding a New Extension
