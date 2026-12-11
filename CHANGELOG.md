@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- **statusline-pi**: Pi no longer fails to start with `Failed to get CPU information` when some CPUs are offline. Bun's `os.cpus()` throws when the CPU numbering in `/proc/stat` has gaps, and the CPU sampler called it unguarded at extension load. The sampler now falls back to the aggregate `cpu` line of `/proc/stat`, and hides the CPU segment instead of throwing if neither source is readable.
+
 ## [0.4.0] — 2026-12-08
 
 ### Added

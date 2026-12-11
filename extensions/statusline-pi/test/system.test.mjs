@@ -1,5 +1,6 @@
 import { describe, it, mock } from "node:test";
 import assert from "node:assert/strict";
+import fs from "node:fs";
 import os from "node:os";
 import {
 	createCpuSampler,
@@ -86,6 +87,49 @@ describe("CPU sampler", () => {
 			assert.ok(Math.abs(pct - 60) < 0.01, `expected ~60%, got ${pct}`);
 		} finally {
 			cpusMock.mock.restore();
+		}
+	});
+
+	it("falls back to /proc/stat when os.cpus() throws (offline CPUs under Bun)", () => {
+		const cpusMock = mock.method(os, "cpus", () => {
+			throw new Error("Failed to get CPU information");
+		});
+		let call = 0;
+		const readMock = mock.method(fs, "readFileSync", () => {
+			call += 1;
+			// user nice system idle iowait irq softirq steal
+			return call === 1
+				? "cpu  200 0 100 1700 5 0 0 0 0 0\ncpu0 100 0 50 850 0 0 0 0 0 0\n"
+				: "cpu  300 0 120 1780 5 0 0 0 0 0\ncpu0 150 0 60 890 0 0 0 0 0 0\n";
+		});
+
+		try {
+			const sampler = createCpuSampler();
+			assert.equal(sampler.sample(), undefined);
+			const pct = sampler.sample();
+			// idle +80, total +200 => busy 120 => 60%
+			assert.ok(Math.abs(pct - 60) < 0.01, `expected ~60%, got ${pct}`);
+		} finally {
+			cpusMock.mock.restore();
+			readMock.mock.restore();
+		}
+	});
+
+	it("returns undefined instead of throwing when no CPU source is readable", () => {
+		const cpusMock = mock.method(os, "cpus", () => {
+			throw new Error("Failed to get CPU information");
+		});
+		const readMock = mock.method(fs, "readFileSync", () => {
+			throw new Error("ENOENT");
+		});
+
+		try {
+			const sampler = createCpuSampler();
+			assert.equal(sampler.sample(), undefined);
+			assert.equal(sampler.sample(), undefined);
+		} finally {
+			cpusMock.mock.restore();
+			readMock.mock.restore();
 		}
 	});
 });
