@@ -1,3 +1,4 @@
+import fs from "node:fs";
 import os from "node:os";
 
 export interface SystemUsageSnapshot {
@@ -30,6 +31,27 @@ function sumCpuTimes(cpus: os.CpuInfo[]): { idle: number; total: number } {
 	return { idle, total };
 }
 
+/**
+ * Aggregate CPU times. Bun's os.cpus() throws "Failed to get CPU information"
+ * when some CPUs are offline (gaps in /proc/stat), so fall back to the
+ * aggregate `cpu` line of /proc/stat. Returns undefined if neither works.
+ */
+function readCpuTimes(): { idle: number; total: number } | undefined {
+	try {
+		return sumCpuTimes(os.cpus());
+	} catch {
+		try {
+			const line = fs.readFileSync("/proc/stat", "utf8").split("\n", 1)[0];
+			const [user, nice, sys, idle, , irq] = line.trim().split(/\s+/).slice(1).map(Number);
+			const total = user + nice + sys + idle + irq;
+			if (!Number.isFinite(total)) return undefined;
+			return { idle, total };
+		} catch {
+			return undefined;
+		}
+	}
+}
+
 export interface CpuSampler {
 	sample(): number | undefined;
 }
@@ -40,8 +62,8 @@ export function createCpuSampler(): CpuSampler {
 
 	return {
 		sample(): number | undefined {
-			const cpus = os.cpus();
-			const current = sumCpuTimes(cpus);
+			const current = readCpuTimes();
+			if (current === undefined) return undefined;
 			if (previous === undefined) {
 				previous = current;
 				return undefined;
