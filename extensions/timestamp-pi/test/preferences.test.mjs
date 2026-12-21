@@ -111,14 +111,36 @@ describe("durable timestamp-pi toggle", { concurrency: false }, () => {
 			writeFileSync(preferencesPath(), JSON.stringify({ version: 7, enabled: true, cacheLastActive: 123 }));
 			assert.deepEqual(loadPreferences(), {});
 			assert.equal(savePreferences(false), true);
-			assert.deepEqual(loadPreferences(), { enabled: false });
-			assert.deepEqual(Object.keys(JSON.parse(readFileSync(preferencesPath(), "utf8"))).sort(), ["enabled", "version"]);
+			assert.deepEqual(loadPreferences(), { enabled: false, cacheCountdownEnabled: true });
+			assert.deepEqual(Object.keys(JSON.parse(readFileSync(preferencesPath(), "utf8"))).sort(), ["cacheCountdownEnabled", "enabled", "version"]);
 			assert.equal(statSync(preferencesPath()).mode & 0o077, 0);
 			assert.deepEqual(readdirSync(temp.root).filter((name) => name.endsWith(".tmp")), []);
 
 			const blocked = join(temp.root, "not-a-directory");
 			writeFileSync(blocked, "occupied");
 			assert.equal(savePreferences(true, blocked), false);
+		} finally {
+			temp.cleanup();
+		}
+	});
+
+	it("persists the cache-countdown toggle and preserves it across enable writes", () => {
+		const temp = withAgentDir();
+		try {
+			assert.equal(savePreferences({ enabled: true, cacheCountdownEnabled: false }), true);
+			assert.deepEqual(loadPreferences(), { enabled: true, cacheCountdownEnabled: false });
+			assert.equal(savePreferences(false), true);
+			assert.deepEqual(loadPreferences(), { enabled: false, cacheCountdownEnabled: false });
+		} finally {
+			temp.cleanup();
+		}
+	});
+
+	it("ignores invalid cache-countdown values while keeping valid enabled values", () => {
+		const temp = withAgentDir();
+		try {
+			writeFileSync(preferencesPath(), JSON.stringify({ version: 1, enabled: false, cacheCountdownEnabled: "never" }));
+			assert.deepEqual(loadPreferences(), { enabled: false });
 		} finally {
 			temp.cleanup();
 		}

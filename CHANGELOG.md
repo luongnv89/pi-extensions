@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- **timestamp-pi**: Added an independently persisted cache-countdown toggle (#158), available as `/timestamp-pi cache on|off|toggle` and from the TUI menu, so local-model users can keep message timestamps without the 5-minute cache-miss countdown.
+
 ## [0.4.0] — 2026-12-08
 
 ### Added

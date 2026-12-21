@@ -135,7 +135,9 @@ export function computeCacheStatus(
 const STATUS_KEY = "cache-timestamp-pi";
 
 export default function timestampPiExtension(pi: ExtensionAPI) {
-  let enabled = loadPreferences()?.enabled ?? true;
+  const preferences = loadPreferences();
+  let enabled = preferences.enabled ?? true;
+  let cacheCountdownEnabled = preferences.cacheCountdownEnabled ?? true;
   let cacheLastActive: number | undefined;
   let refreshTimer: ReturnType<typeof setInterval> | undefined;
   let mountedCtx: ExtensionContext | undefined;
@@ -167,6 +169,7 @@ export default function timestampPiExtension(pi: ExtensionAPI) {
 
     // A response that read from or wrote to the prompt cache refreshes the TTL.
     if (
+      cacheCountdownEnabled &&
       message.role === "assistant" &&
       message.usage &&
       (message.usage.cacheRead > 0 || message.usage.cacheWrite > 0)
@@ -202,8 +205,20 @@ export default function timestampPiExtension(pi: ExtensionAPI) {
         await setEnabled(false, ctx);
         return;
       }
+      if (command === "cache" || command === "cache toggle") {
+        await setCacheCountdownEnabled(!cacheCountdownEnabled, ctx);
+        return;
+      }
+      if (command === "cache on" || command === "cache enable") {
+        await setCacheCountdownEnabled(true, ctx);
+        return;
+      }
+      if (command === "cache off" || command === "cache disable") {
+        await setCacheCountdownEnabled(false, ctx);
+        return;
+      }
 
-      if (ctx.hasUI) ctx.ui.notify("Usage: /timestamp-pi [toggle|on|off]", "error");
+      if (ctx.hasUI) ctx.ui.notify("Usage: /timestamp-pi [toggle|on|off|cache [toggle|on|off]]", "error");
     },
   });
 
@@ -212,14 +227,19 @@ export default function timestampPiExtension(pi: ExtensionAPI) {
     const toggleLabel = nextEnabled
       ? "Enable timestamp-pi (currently disabled)"
       : "Disable timestamp-pi (currently enabled)";
-    const choice = await ctx.ui.select("timestamp-pi", [toggleLabel, "Close"]);
+    const nextCacheCountdownEnabled = !cacheCountdownEnabled;
+    const cacheToggleLabel = nextCacheCountdownEnabled
+      ? "Enable cache countdown (currently disabled)"
+      : "Disable cache countdown (currently enabled)";
+    const choice = await ctx.ui.select("timestamp-pi", [toggleLabel, cacheToggleLabel, "Close"]);
     if (choice === undefined || choice === "Close") return;
     if (choice === toggleLabel) await setEnabled(nextEnabled, ctx);
+    if (choice === cacheToggleLabel) await setCacheCountdownEnabled(nextCacheCountdownEnabled, ctx);
   }
 
   async function setEnabled(next: boolean, ctx: ExtensionContext): Promise<void> {
     enabled = next;
-    if (!savePreferences(enabled) && ctx.hasUI) {
+    if (!savePreferences({ enabled, cacheCountdownEnabled }) && ctx.hasUI) {
       ctx.ui.notify("Could not save timestamp-pi preference; this change applies to the current session only.", "warning");
     }
     if (enabled) {
@@ -228,6 +248,16 @@ export default function timestampPiExtension(pi: ExtensionAPI) {
       unmount(ctx);
     }
     if (ctx.hasUI) ctx.ui.notify(`timestamp-pi ${enabled ? "enabled" : "disabled"}`, "info");
+  }
+
+  async function setCacheCountdownEnabled(next: boolean, ctx: ExtensionContext): Promise<void> {
+    cacheCountdownEnabled = next;
+    if (!next) cacheLastActive = undefined;
+    if (!savePreferences({ enabled, cacheCountdownEnabled }) && ctx.hasUI) {
+      ctx.ui.notify("Could not save timestamp-pi preference; this change applies to the current session only.", "warning");
+    }
+    syncStatus();
+    if (ctx.hasUI) ctx.ui.notify(`timestamp-pi cache countdown ${cacheCountdownEnabled ? "enabled" : "disabled"}`, "info");
   }
 
   function ensureTimer(): void {
@@ -264,7 +294,7 @@ export default function timestampPiExtension(pi: ExtensionAPI) {
   function syncStatus(): void {
     if (!mountedCtx?.hasUI) return;
     const status = computeCacheStatus(cacheLastActive, Date.now());
-    const hasContent = enabled && status.state !== "idle";
+    const hasContent = enabled && cacheCountdownEnabled && status.state !== "idle";
 
     if (hasContent) {
       const tone =

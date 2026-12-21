@@ -9,10 +9,12 @@ export const PREFERENCES_VERSION = 1;
 export type TimestampPreferences = {
 	version: typeof PREFERENCES_VERSION;
 	enabled: boolean;
+	cacheCountdownEnabled: boolean;
 };
 
 export type TimestampPreferencesPatch = {
 	enabled?: boolean;
+	cacheCountdownEnabled?: boolean;
 };
 
 export function preferencesPath(agentDir: string = getAgentDir()): string {
@@ -29,20 +31,39 @@ export function loadPreferences(agentDir: string = getAgentDir()): TimestampPref
 	}
 	if (!isRecord(parsed)) return {};
 	if (parsed.version !== undefined && parsed.version !== PREFERENCES_VERSION) return {};
-	return typeof parsed.enabled === "boolean" ? { enabled: parsed.enabled } : {};
+	const patch: TimestampPreferencesPatch = {};
+	if (typeof parsed.enabled === "boolean") patch.enabled = parsed.enabled;
+	if (typeof parsed.cacheCountdownEnabled === "boolean") patch.cacheCountdownEnabled = parsed.cacheCountdownEnabled;
+	return patch;
 }
 
-/** Atomically replace the private preferences file with mode-0600 contents. */
-export function savePreferences(enabled: boolean, agentDir: string = getAgentDir()): boolean {
-	if (typeof enabled !== "boolean") return false;
+/**
+ * Atomically replace the private preferences file with mode-0600 contents.
+ * An omitted cacheCountdownEnabled preserves the saved value and defaults on.
+ */
+export function savePreferences(enabled: boolean, agentDir?: string): boolean;
+export function savePreferences(preferences: TimestampPreferencesPatch, agentDir?: string): boolean;
+export function savePreferences(
+	input: boolean | TimestampPreferencesPatch,
+	agentDir: string = getAgentDir(),
+): boolean {
+	const patch = typeof input === "boolean" ? { enabled: input } : input;
+	if (!isRecord(patch)) return false;
+	if (typeof patch.enabled !== "boolean") return false;
+	if (patch.cacheCountdownEnabled !== undefined && typeof patch.cacheCountdownEnabled !== "boolean") return false;
 
+	const existing = loadPreferences(agentDir);
 	const targetPath = preferencesPath(agentDir);
 	const temporaryPath = join(agentDir, `.${PREFERENCES_FILE_NAME}.${process.pid}.${randomUUID()}.tmp`);
 	let fileDescriptor: number | undefined;
 	try {
 		mkdirSync(agentDir, { recursive: true, mode: 0o700 });
 		fileDescriptor = openSync(temporaryPath, "wx", 0o600);
-		const preferences: TimestampPreferences = { version: PREFERENCES_VERSION, enabled };
+		const preferences: TimestampPreferences = {
+			version: PREFERENCES_VERSION,
+			enabled: patch.enabled,
+			cacheCountdownEnabled: patch.cacheCountdownEnabled ?? existing.cacheCountdownEnabled ?? true,
+		};
 		writeFileSync(fileDescriptor, `${JSON.stringify(preferences, null, 2)}\n`, "utf8");
 		fsyncSync(fileDescriptor);
 		closeSync(fileDescriptor);

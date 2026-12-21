@@ -374,7 +374,7 @@ are rendered TUI-only — never sent to the LLM. Requires Pi >= 0.84.
 pi install npm:timestamp-pi   # or: pi -e ./extensions/timestamp-pi
 ```
 
-**Commands:** `/timestamp-pi` — toggle timestamps and cache countdown
+**Commands:** `/timestamp-pi` — toggle timestamps; `/timestamp-pi cache off` — disable only the cache countdown
 
 </details>
 
