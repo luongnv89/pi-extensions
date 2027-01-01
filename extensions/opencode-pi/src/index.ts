@@ -342,8 +342,9 @@ export function resolveOpencodeBinary(
  * Only the line carrying the invocation (`%*`) is read, so a helper such as
  * `node.exe` mentioned in an `IF EXIST` guard can never be mistaken for the
  * target. `SET "NAME=value"` assignments are substituted once, which covers
- * both `cmd-shim` shapes: `"%dp0%\node_modules\...\cli.exe" %*` and
- * `"%NODE_EXE%" "%CLI_JS%" %*` with `node` and a `.js` entrypoint.
+ * the `cmd-shim` shapes: `"%dp0%\node_modules\...\cli.exe" %*`,
+ * `"%NODE_EXE%" "%CLI_JS%" %*` with `node` and a `.js` entrypoint, and
+ * `node` with an extensionless entrypoint (`opencode-ai` 1.0.63-1.15.0).
  * Returns `undefined` when the shim names nothing runnable, which leaves the
  * earlier behaviour in place instead of guessing.
  */
@@ -385,10 +386,16 @@ function shimCommand(
   );
   for (const [index, program] of tokens.entries()) {
     if (/^(?:.*[\\/])?node(?:\.exe)?$/i.test(program)) {
+      // The entrypoint is named by its position, not by its extension:
+      // node-shebang installs of `opencode-ai` 1.0.63 through 1.15.0 ship an
+      // extensionless `bin/opencode`, and cmd-shim invokes `node` with the
+      // entrypoint right after it and no node flags, so an extension test
+      // missed every extensionless install. Older `/bin/sh` shims have no
+      // `node` token and never reach this branch.
       const script = tokens
         .slice(index + 1)
-        .find((token) => /\.(?:js|cjs|mjs)$/i.test(token));
-      if (!script || !exists(script)) return undefined;
+        .find((token) => !token.startsWith("-") && exists(token));
+      if (!script) return undefined;
       const sibling = join(shimDir, "node.exe");
       const node = /\.exe$/i.test(program) && exists(program)
         ? program
